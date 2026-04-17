@@ -7,10 +7,88 @@
 import Foundation
 import UIKit
 
+private enum TurnTimelineProjectionPolicy {
+    // Long chats can contain thousands of persisted rows. Keep initial/open-chat projection
+    // bounded to the recent tail so selecting one thread does not freeze the whole screen.
+    static let rawMessageLimit = 400
+    static let eagerHydrationMessageLimit = 400
+}
+
+private enum CanonicalHistoryReconcileRetryPolicy {
+    // Transient thread/read failures should self-heal, but with a small delay so we do not
+    // spin aggressively when the bridge or socket is still recovering.
+    static let transientErrorDelayNanoseconds: UInt64 = 1_500_000_000
+}
+
 extension CodexService {
+    enum ThreadHistoryLoadOutcome: Equatable {
+        case alreadyHydrated
+        case notMaterialized
+        case skippedForRunningThread
+        case loadedCanonicalHistory
+        case loadedRecentWindow
+
+        var didCompleteCanonicalReconcile: Bool {
+            self == .loadedCanonicalHistory
+        }
+
+        var needsCanonicalRetry: Bool {
+            self == .loadedRecentWindow || self == .skippedForRunningThread
+        }
+    }
+
+    enum ThreadDisplayPhase: Equatable {
+        case loading
+        case empty
+        case ready
+    }
+
     // Returns the full persisted timeline for a single thread.
     func messages(for threadId: String) -> [CodexMessage] {
         messagesByThread[threadId] ?? []
+    }
+
+    // Centralizes first-open display state so reconnect jitter does not bounce
+    // an existing chat between loading and the empty placeholder.
+    func threadDisplayPhase(threadId: String) -> ThreadDisplayPhase {
+        if !messages(for: threadId).isEmpty || threadHasActiveOrRunningTurn(threadId) {
+            return .ready
+        }
+
+        if shouldSkipInitialDisplayHydration(threadId: threadId)
+            || shouldShowImmediateEmptyPlaceholder(threadId: threadId) {
+            return .empty
+        }
+
+        if loadingThreadIDs.contains(threadId) {
+            return .loading
+        }
+
+        if !hydratedThreadIDs.contains(threadId) {
+            return .loading
+        }
+
+        return .empty
+    }
+
+    // Treats placeholder-only chats as intentionally blank so the UI does not flash
+    // a loading state before the thread-open preparation path can confirm the skip.
+    func shouldShowImmediateEmptyPlaceholder(threadId: String) -> Bool {
+        guard !threadHasActiveOrRunningTurn(threadId),
+              messages(for: threadId).isEmpty,
+              let thread = thread(for: threadId),
+              thread.syncState == .live else {
+            return false
+        }
+
+        let preview = thread.preview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard preview.isEmpty else {
+            return false
+        }
+
+        // Keep a brand-new blank chat on the empty composer even if a hydration
+        // race briefly toggled the thread into a loading state behind the scenes.
+        return thread.displayTitle == CodexThread.defaultDisplayTitle
     }
 
     // Returns a lightweight per-thread revision token for any message timeline mutation.
@@ -39,6 +117,13 @@ extension CodexService {
         latestRepoAffectingMessageSignalByThread.removeValue(forKey: threadId)
         assistantRevertStateCacheByThread.removeValue(forKey: threadId)
         threadsPendingCompletionHaptic.remove(threadId)
+        threadsNeedingCanonicalHistoryReconcile.remove(threadId)
+        threadsWithSatisfiedDeferredHistoryHydration.remove(threadId)
+        canonicalHistoryReconcileTaskByThreadID[threadId]?.cancel()
+        canonicalHistoryReconcileTaskByThreadID.removeValue(forKey: threadId)
+        canonicalHistoryReconcileRetryTaskByThreadID[threadId]?.cancel()
+        canonicalHistoryReconcileRetryTaskByThreadID.removeValue(forKey: threadId)
+        cancelPerThreadRefreshWork(for: threadId)
     }
 
     // Clears every service-owned timeline cache during global teardown.
@@ -49,6 +134,13 @@ extension CodexService {
         latestAssistantOutputByThread.removeAll()
         latestRepoAffectingMessageSignalByThread.removeAll()
         assistantRevertStateCacheByThread.removeAll()
+        threadsNeedingCanonicalHistoryReconcile.removeAll()
+        threadsWithSatisfiedDeferredHistoryHydration.removeAll()
+        canonicalHistoryReconcileTaskByThreadID.values.forEach { $0.cancel() }
+        canonicalHistoryReconcileTaskByThreadID.removeAll()
+        canonicalHistoryReconcileRetryTaskByThreadID.values.forEach { $0.cancel() }
+        canonicalHistoryReconcileRetryTaskByThreadID.removeAll()
+        cancelAllPerThreadRefreshWork()
     }
 
     // Refreshes the derived output cache and bumps the thread timeline revision.
@@ -102,10 +194,12 @@ extension CodexService {
         state.renderSnapshot = TurnTimelineRenderSnapshot(
             threadID: threadId,
             messages: projectedMessages,
+            planMatchingMessages: state.renderSnapshot.planMatchingMessages,
             timelineChangeToken: revision,
             activeTurnID: state.renderSnapshot.activeTurnID,
             isThreadRunning: state.renderSnapshot.isThreadRunning,
             latestTurnTerminalState: state.renderSnapshot.latestTurnTerminalState,
+            completedTurnIDs: state.renderSnapshot.completedTurnIDs,
             stoppedTurnIDs: state.renderSnapshot.stoppedTurnIDs,
             assistantRevertStatesByMessageID: state.renderSnapshot.assistantRevertStatesByMessageID,
             repoRefreshSignal: state.renderSnapshot.repoRefreshSignal
@@ -159,6 +253,7 @@ extension CodexService {
         clearMirroredRunningCatchupNeeded(for: threadId)
         refreshBusyRepoRootsAndDependentTimelineStates()
         refreshThreadTimelineState(for: threadId)
+        scheduleCanonicalHistoryReconcileIfNeeded(for: threadId)
     }
 
     // Clears every running marker during disconnect/cleanup so stale repo-busy state cannot leak.
@@ -171,6 +266,110 @@ extension CodexService {
         // Always refresh all threads: threads without a gitWorkingDirectory won't appear in
         // changedRoots but still need their isThreadRunning flag updated after clearing.
         refreshAllThreadTimelineStates()
+        for threadId in threadsNeedingCanonicalHistoryReconcile {
+            scheduleCanonicalHistoryReconcileIfNeeded(for: threadId)
+        }
+    }
+
+    // Schedules one full reconcile after a lightweight running catch-up once the thread settles.
+    func scheduleCanonicalHistoryReconcileIfNeeded(for threadId: String) {
+        guard threadsNeedingCanonicalHistoryReconcile.contains(threadId),
+              canonicalHistoryReconcileTaskByThreadID[threadId] == nil,
+              canonicalHistoryReconcileRetryTaskByThreadID[threadId] == nil,
+              isConnected,
+              !threadHasActiveOrRunningTurn(threadId),
+              thread(for: threadId)?.syncState == .live else {
+            return
+        }
+
+        canonicalHistoryReconcileTaskByThreadID[threadId] = Task { @MainActor [weak self] in
+            var shouldRetry = false
+            var retryDelayNanoseconds: UInt64 = 0
+            defer {
+                self?.canonicalHistoryReconcileTaskByThreadID.removeValue(forKey: threadId)
+                if shouldRetry {
+                    self?.canonicalHistoryReconcileRetryTaskByThreadID[threadId]?.cancel()
+                    self?.canonicalHistoryReconcileRetryTaskByThreadID[threadId] = Task { @MainActor [weak self] in
+                        defer {
+                            self?.canonicalHistoryReconcileRetryTaskByThreadID.removeValue(forKey: threadId)
+                        }
+                        if retryDelayNanoseconds > 0 {
+                            try? await Task.sleep(nanoseconds: retryDelayNanoseconds)
+                        }
+                        guard !Task.isCancelled else {
+                            return
+                        }
+                        self?.scheduleCanonicalHistoryReconcileIfNeeded(for: threadId)
+                    }
+                }
+            }
+
+            guard let self,
+                  self.threadsNeedingCanonicalHistoryReconcile.contains(threadId),
+                  self.isConnected,
+                  !self.threadHasActiveOrRunningTurn(threadId),
+                  self.thread(for: threadId)?.syncState == .live else {
+                return
+            }
+
+            do {
+                let outcome = try await self.loadThreadHistoryIfNeeded(threadId: threadId, forceRefresh: true)
+                guard !Task.isCancelled else { return }
+                if outcome.didCompleteCanonicalReconcile {
+                    self.markThreadCanonicalHistoryReconciled(threadId)
+                } else if outcome.needsCanonicalRetry,
+                          self.threadsNeedingCanonicalHistoryReconcile.contains(threadId),
+                          self.isConnected,
+                          !self.threadHasActiveOrRunningTurn(threadId),
+                          self.thread(for: threadId)?.syncState == .live {
+                    shouldRetry = true
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.shouldTreatAsThreadNotFound(error) {
+                    self.threadsNeedingCanonicalHistoryReconcile.remove(threadId)
+                    self.threadsWithSatisfiedDeferredHistoryHydration.remove(threadId)
+                    self.handleMissingThread(threadId)
+                } else if self.threadsNeedingCanonicalHistoryReconcile.contains(threadId),
+                          self.isConnected,
+                          !self.threadHasActiveOrRunningTurn(threadId),
+                          self.thread(for: threadId)?.syncState == .live {
+                    shouldRetry = true
+                    retryDelayNanoseconds = CanonicalHistoryReconcileRetryPolicy.transientErrorDelayNanoseconds
+                }
+            }
+        }
+    }
+
+    // Marks a large chat as "local-first for now, but still needs one authoritative server merge".
+    func markThreadNeedingCanonicalHistoryReconcile(
+        _ threadId: String,
+        requestImmediateSync: Bool = false
+    ) {
+        threadsWithSatisfiedDeferredHistoryHydration.remove(threadId)
+        threadsNeedingCanonicalHistoryReconcile.insert(threadId)
+        scheduleCanonicalHistoryReconcileIfNeeded(for: threadId)
+
+        guard requestImmediateSync else {
+            return
+        }
+
+        requestImmediateActiveThreadSync(threadId: threadId)
+    }
+
+    // Clears the deferred-hydration pending flag only after a full canonical merge succeeds.
+    func markThreadCanonicalHistoryReconciled(_ threadId: String) {
+        guard threadsNeedingCanonicalHistoryReconcile.contains(threadId)
+                || threadsWithSatisfiedDeferredHistoryHydration.contains(threadId)
+                || hasLargePersistedTranscript(threadId: threadId) else {
+            threadsNeedingCanonicalHistoryReconcile.remove(threadId)
+            threadsWithSatisfiedDeferredHistoryHydration.remove(threadId)
+            return
+        }
+
+        threadsNeedingCanonicalHistoryReconcile.remove(threadId)
+        threadsWithSatisfiedDeferredHistoryHydration.insert(threadId)
     }
 
     // Returns the latest real terminal outcome seen for a thread.
@@ -189,10 +388,10 @@ extension CodexService {
         stoppedTurnIDsByThread[threadId] ?? []
     }
 
-    // Returns the sidebar run badge state for a thread with deterministic priority.
+    // Returns sidebar-only chat badge state. This intentionally stays separate from
+    // per-turn runtime truth so "chat finished unread" does not leak into timeline logic.
     func threadRunBadgeState(for threadId: String) -> CodexThreadRunBadgeState? {
-        if runningThreadIDs.contains(threadId)
-            || activeTurnIdByThread[threadId] != nil {
+        if threadHasActiveOrRunningTurn(threadId) {
             return .running
         }
         if failedThreadIDs.contains(threadId) {
@@ -224,8 +423,8 @@ extension CodexService {
         updateBackgroundRunGraceTask()
     }
 
-    // Hides the visible running state when a stop attempt proves we still do not have a
-    // usable turn id, while keeping fallback recovery alive in the background.
+    // Drops the eager runtime-running flag after a stop attempt proves the server still
+    // has not published a usable turn id, while keeping protected fallback recovery alive.
     func demoteVisibleRunningStateToProtectedFallback(for threadId: String) {
         runningThreadIDs.remove(threadId)
         refreshBusyRepoRootsAndDependentTimelineStates()
@@ -239,7 +438,7 @@ extension CodexService {
         failedThreadIDs.remove(threadId)
     }
 
-    // Marks a thread as ready only when the user is not already viewing it.
+    // Marks a chat as ready for sidebar presentation only when it completed off-screen.
     func markReadyIfUnread(threadId: String) {
         clearRunningThreadWatch(threadId)
         let wasAlreadyReady = readyThreadIDs.contains(threadId)
@@ -299,6 +498,8 @@ extension CodexService {
         activeThreadId = threadId
         markThreadAsViewed(threadId)
         updateCurrentOutput(for: threadId)
+        var didRefreshRunningState = false
+        var shouldRequestImmediateSync = true
 
         guard isConnected else {
             return true
@@ -309,6 +510,27 @@ extension CodexService {
         // thread is already running and the user simply wants a blank composer.
         if shouldSkipInitialDisplayHydration(threadId: threadId) {
             return true
+        }
+
+        // Reopening a huge, already-materialized chat should prefer local persisted rows over
+        // an immediate full resume/read pass, otherwise one tap can freeze the app on-device.
+        if shouldDeferHeavyDisplayHydration(threadId: threadId) {
+            // Large chats still need one lightweight turn-state ping so reconnect can rediscover
+            // a live run before we decide to trust the local persisted transcript.
+            didRefreshRunningState = await refreshInFlightTurnState(threadId: threadId)
+            guard !Task.isCancelled else {
+                return false
+            }
+            if shouldTrustClosedStateAfterTurnRefresh(
+                threadId: threadId,
+                didRefreshTurnState: didRefreshRunningState
+            ) {
+                markThreadNeedingCanonicalHistoryReconcile(
+                    threadId,
+                    requestImmediateSync: activeThreadId == threadId
+                )
+                return true
+            }
         }
 
         do {
@@ -323,26 +545,31 @@ extension CodexService {
             return false
         }
 
-        // Rehydrate in-flight turn metadata after reconnect/background transitions.
-        // Without this refresh, stop-state can disappear until a new live event arrives.
-        await refreshInFlightTurnState(threadId: threadId)
+        let catchupOutcome = await catchUpRunningThreadIfNeeded(
+            threadId: threadId,
+            shouldForceResume: true,
+            didRefreshTurnState: didRefreshRunningState
+        )
         guard !Task.isCancelled else {
             return false
         }
 
-        if threadHasActiveOrRunningTurn(threadId) {
+        if catchupOutcome.isRunning {
             // When reopening a running thread, force a fresh resume snapshot so the
             // timeline catches up with output produced while the thread was off-screen.
-            _ = try? await ensureThreadResumed(threadId: threadId, force: true)
-            guard !Task.isCancelled else {
-                return false
+            // Keep a sync fallback only when the shared catch-up pipeline skipped
+            // the forced resume for throttling or a transient refresh failure.
+            if catchupOutcome.didRunForcedResume {
+                shouldRequestImmediateSync = false
             }
             updateCurrentOutput(for: threadId)
         }
         guard !Task.isCancelled, activeThreadId == threadId else {
             return false
         }
-        requestImmediateActiveThreadSync(threadId: threadId)
+        if shouldRequestImmediateSync {
+            requestImmediateActiveThreadSync(threadId: threadId)
+        }
         return true
     }
 
@@ -356,6 +583,55 @@ extension CodexService {
             return false
         }
 
+        return true
+    }
+
+    // Prefers the locally persisted transcript when a non-running thread is already huge.
+    // The active sync loop can still refresh lighter chats, but giant histories should not
+    // block first paint or crash the device just because the user tapped the row.
+    func shouldDeferHeavyDisplayHydration(threadId: String) -> Bool {
+        guard !threadHasActiveOrRunningTurn(threadId) else {
+            return false
+        }
+
+        if threadsNeedingCanonicalHistoryReconcile.contains(threadId) {
+            return false
+        }
+
+        if threadsWithSatisfiedDeferredHistoryHydration.contains(threadId) {
+            return true
+        }
+
+        guard hasLargePersistedTranscript(threadId: threadId) else {
+            return false
+        }
+
+        return true
+    }
+
+    // Centralizes the "large chat" threshold so deferred hydration only applies to heavy transcripts.
+    func hasLargePersistedTranscript(threadId: String) -> Bool {
+        messages(for: threadId).count > TurnTimelineProjectionPolicy.eagerHydrationMessageLimit
+    }
+
+    // Only trust a "thread is closed" decision when the turn-state refresh actually succeeded.
+    // A failed ping means "unknown", so callers should fall back instead of bailing out early.
+    func shouldTrustClosedStateAfterTurnRefresh(threadId: String, didRefreshTurnState: Bool) -> Bool {
+        didRefreshTurnState && !threadHasActiveOrRunningTurn(threadId)
+    }
+
+    // Prevents repeated forced resumes when the user rapidly switches between running chats.
+    func takeForcedRunningResumePermit(
+        for threadId: String,
+        minInterval: TimeInterval = 1.0,
+        now: Date = Date()
+    ) -> Bool {
+        if let lastRefreshAt = lastForcedRunningResumeAtByThread[threadId],
+           now.timeIntervalSince(lastRefreshAt) < minInterval {
+            return false
+        }
+
+        lastForcedRunningResumeAtByThread[threadId] = now
         return true
     }
 
@@ -394,88 +670,166 @@ extension CodexService {
     }
 
     // Loads thread/read(includeTurns=true) once per thread to backfill old messages.
+    @discardableResult
     func loadThreadHistoryIfNeeded(
         threadId: String,
         forceRefresh: Bool = false,
-        markHydratedWhenNotMaterialized: Bool = true
-    ) async throws {
+        markHydratedWhenNotMaterialized: Bool = true,
+        allowForceRefreshRetry: Bool = true
+    ) async throws -> ThreadHistoryLoadOutcome {
+        if forceRefresh {
+            forcedHistoryLoadThreadIDs.insert(threadId)
+        }
         if !forceRefresh, hydratedThreadIDs.contains(threadId) {
-            return
+            return .alreadyHydrated
+        }
+        if !markHydratedWhenNotMaterialized {
+            deferHydratedMarkForNotMaterializedThreadIDs.insert(threadId)
         }
 
-        if loadingThreadIDs.contains(threadId) {
-            return
+        if let existingTask = threadHistoryLoadTaskByThreadID[threadId] {
+            let outcome = try await existingTask.value
+            if forceRefresh,
+               allowForceRefreshRetry,
+               outcome == .skippedForRunningThread,
+               threadHasActiveOrRunningTurn(threadId) {
+                forcedHistoryLoadThreadIDs.insert(threadId)
+                return try await loadThreadHistoryIfNeeded(
+                    threadId: threadId,
+                    forceRefresh: true,
+                    markHydratedWhenNotMaterialized: markHydratedWhenNotMaterialized,
+                    allowForceRefreshRetry: false
+                )
+            }
+            return outcome
         }
 
-        loadingThreadIDs.insert(threadId)
-        defer { loadingThreadIDs.remove(threadId) }
-
-        // First try with includeTurns to get full history.
-        // Falls back without includeTurns if the thread has no messages yet
-        // (server returns -32600 "not materialized yet").
-        let paramsWithTurns: JSONValue = .object([
-            "threadId": .string(threadId),
-            "includeTurns": .bool(true),
-        ])
-
-        var response: RPCMessage
-        do {
-            response = try await sendRequest(method: "thread/read", params: paramsWithTurns)
-        } catch let error as CodexServiceError {
-            if case .rpcError(let rpcError) = error, rpcError.code == -32600 {
-                // Sidebar/timeline metadata fetches should keep retrying while the child thread
-                // is still materializing, but full history hydration can stop here.
-                if markHydratedWhenNotMaterialized {
-                    hydratedThreadIDs.insert(threadId)
+        let refreshGeneration = currentPerThreadRefreshGeneration(for: threadId)
+        let task = Task<ThreadHistoryLoadOutcome, Error> { @MainActor in
+            loadingThreadIDs.insert(threadId)
+            defer {
+                // Only clear bookkeeping for the latest refresh generation.
+                if isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) {
+                    loadingThreadIDs.remove(threadId)
+                    threadHistoryLoadTaskByThreadID.removeValue(forKey: threadId)
+                    forcedHistoryLoadThreadIDs.remove(threadId)
+                    deferHydratedMarkForNotMaterializedThreadIDs.remove(threadId)
                 }
-                return
             }
-            throw error
-        }
 
-        guard let resultObject = response.result?.objectValue,
-              let threadObject = resultObject["thread"]?.objectValue else {
-            throw CodexServiceError.invalidResponse("thread/read response missing thread payload")
-        }
+            // First try with includeTurns to get full history.
+            // Falls back without includeTurns if the thread has no messages yet
+            // (server returns -32600 "not materialized yet").
+            let paramsWithTurns: JSONValue = .object([
+                "threadId": .string(threadId),
+                "includeTurns": .bool(true),
+            ])
 
-        extractContextWindowUsageIfAvailable(threadId: threadId, threadObject: threadObject)
+            let response: RPCMessage
+            do {
+                response = try await sendRequest(method: "thread/read", params: paramsWithTurns)
+            } catch let error as CodexServiceError {
+                if case .rpcError(let rpcError) = error, rpcError.code == -32600 {
+                    // Sidebar/timeline metadata fetches should keep retrying while the child thread
+                    // is still materializing, but full history hydration can stop here.
+                    let shouldMarkHydrated = markHydratedWhenNotMaterialized
+                        && !deferHydratedMarkForNotMaterializedThreadIDs.contains(threadId)
+                    if shouldMarkHydrated {
+                        hydratedThreadIDs.insert(threadId)
+                    }
+                    return .notMaterialized
+                }
+                throw error
+            }
 
-        // Upsert thread metadata (name, agentNickname, agentRole, model, etc.)
-        // so subagent identity resolves without navigating into the child thread.
-        if let threadData = try? JSONEncoder().encode(JSONValue.object(threadObject)),
-           let decoded = try? JSONDecoder().decode(CodexThread.self, from: threadData) {
-            upsertThread(decoded, treatAsServerState: true)
-        }
+            guard !Task.isCancelled,
+                  isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) else {
+                throw CancellationError()
+            }
 
-        // A turn may have started while thread/read was in flight. Normal background
-        // history loads should still stay out of the way, but forced refreshes are
-        // used when reopening a running thread and need to merge the latest snapshot.
-        if threadHasActiveOrRunningTurn(threadId) && !forceRefresh {
-            hydratedThreadIDs.insert(threadId)
-            return
-        }
+            guard let resultObject = response.result?.objectValue,
+                  let threadObject = resultObject["thread"]?.objectValue else {
+                throw CodexServiceError.invalidResponse("thread/read response missing thread payload")
+            }
 
-        let historyMessages = decodeMessagesFromThreadRead(threadId: threadId, threadObject: threadObject)
-        registerSubagentThreads(from: historyMessages, parentThreadId: threadId)
-        if !historyMessages.isEmpty {
-            let existingMessages = messagesByThread[threadId] ?? []
-            let activeThreadIDs = Set(activeTurnIdByThread.keys)
-            let runningIDs = runningThreadIDs
-            let merged = await Task.detached {
-                Self.mergeHistoryMessages(existingMessages, historyMessages, activeThreadIDs: activeThreadIDs, runningThreadIDs: runningIDs)
-            }.value
-            guard forceRefresh || !threadHasActiveOrRunningTurn(threadId) else {
+            extractContextWindowUsageIfAvailable(threadId: threadId, threadObject: threadObject)
+
+            // Upsert thread metadata (name, agentNickname, agentRole, model, etc.)
+            // so subagent identity resolves without navigating into the child thread.
+            if let threadData = try? JSONEncoder().encode(JSONValue.object(threadObject)),
+               let decoded = try? JSONDecoder().decode(CodexThread.self, from: threadData) {
+                upsertThread(decoded, treatAsServerState: true)
+            }
+
+            let shouldForceRefresh = forceRefresh || forcedHistoryLoadThreadIDs.contains(threadId)
+
+            // A turn may have started while thread/read was in flight. Normal background
+            // history loads should still stay out of the way, but forced refreshes are
+            // used when reopening a running thread and need to merge the latest snapshot.
+            if threadHasActiveOrRunningTurn(threadId) && !shouldForceRefresh {
                 hydratedThreadIDs.insert(threadId)
-                return
+                return .skippedForRunningThread
             }
-            if merged != existingMessages {
-                messagesByThread[threadId] = merged
-                persistMessages()
-                updateCurrentOutput(for: threadId)
+
+            let historyMessages = decodeMessagesFromThreadRead(threadId: threadId, threadObject: threadObject)
+            registerSubagentThreads(from: historyMessages, parentThreadId: threadId)
+            var outcome: ThreadHistoryLoadOutcome = .loadedCanonicalHistory
+            if !historyMessages.isEmpty {
+                let existingMessages = messagesByThread[threadId] ?? []
+                let activeThreadIDs = Set(activeTurnIdByThread.keys)
+                let runningIDs = runningThreadIDs
+                let usedRecentWindow = shouldForceRefresh
+                    && threadHasActiveOrRunningTurn(threadId)
+                    && Self.shouldPreferRecentHistoryWindow(
+                        existingCount: existingMessages.count,
+                        historyCount: historyMessages.count
+                    )
+                if usedRecentWindow {
+                    markThreadNeedingCanonicalHistoryReconcile(threadId)
+                }
+                let merged = try await mergeHistoryMessagesOffMainActor(
+                    existing: existingMessages,
+                    history: historyMessages,
+                    activeThreadIDs: activeThreadIDs,
+                    runningThreadIDs: runningIDs,
+                    preferRecentWindow: usedRecentWindow
+                )
+                guard !Task.isCancelled,
+                      isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) else {
+                    throw CancellationError()
+                }
+                guard shouldForceRefresh || !threadHasActiveOrRunningTurn(threadId) else {
+                    hydratedThreadIDs.insert(threadId)
+                    return .skippedForRunningThread
+                }
+                if merged != existingMessages {
+                    messagesByThread[threadId] = merged
+                    persistMessages()
+                    updateCurrentOutput(for: threadId)
+                }
+                if usedRecentWindow {
+                    outcome = .loadedRecentWindow
+                    if !threadHasActiveOrRunningTurn(threadId) {
+                        scheduleCanonicalHistoryReconcileIfNeeded(for: threadId)
+                    }
+                } else if !threadHasActiveOrRunningTurn(threadId) {
+                    markThreadCanonicalHistoryReconciled(threadId)
+                }
             }
+
+            guard !Task.isCancelled,
+                  isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) else {
+                throw CancellationError()
+            }
+            if outcome.didCompleteCanonicalReconcile, !threadHasActiveOrRunningTurn(threadId) {
+                markThreadCanonicalHistoryReconciled(threadId)
+            }
+            hydratedThreadIDs.insert(threadId)
+            return outcome
         }
 
-        hydratedThreadIDs.insert(threadId)
+        threadHistoryLoadTaskByThreadID[threadId] = task
+        return try await task.value
     }
 
     // Extracts context window usage from thread/read response if the runtime includes it.
@@ -965,6 +1319,28 @@ extension CodexService {
             return
         }
 
+        persistMessages()
+        if let activeThreadId {
+            updateCurrentOutput(for: activeThreadId)
+        }
+    }
+
+    // Clears all unresolved structured prompts in a thread when the user exits native plan mode.
+    func removeAllStructuredUserInputPrompts(threadId: String) {
+        guard var threadMessages = messagesByThread[threadId] else {
+            return
+        }
+
+        let previousCount = threadMessages.count
+        threadMessages.removeAll { message in
+            message.kind == .userInputPrompt
+        }
+
+        guard threadMessages.count != previousCount else {
+            return
+        }
+
+        messagesByThread[threadId] = threadMessages
         persistMessages()
         if let activeThreadId {
             updateCurrentOutput(for: activeThreadId)
@@ -2198,7 +2574,7 @@ extension CodexService {
     ) {
         let normalizedText = matchingText.trimmingCharacters(in: .whitespacesAndNewlines)
         let matchingAttachmentSignature = matchingAttachments
-            .map { $0.payloadDataURL ?? $0.sourceURL ?? $0.thumbnailBase64JPEG }
+            .map(\.stableIdentityKey)
             .joined(separator: "|")
 
         guard (!normalizedText.isEmpty || !matchingAttachmentSignature.isEmpty),
@@ -2209,7 +2585,7 @@ extension CodexService {
         guard let index = threadMessages.indices.reversed().first(where: { index in
             let message = threadMessages[index]
             let messageAttachmentSignature = message.attachments
-                .map { $0.payloadDataURL ?? $0.sourceURL ?? $0.thumbnailBase64JPEG }
+                .map(\.stableIdentityKey)
                 .joined(separator: "|")
             let matchesText = normalizedText.isEmpty
                 || message.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedText
@@ -2490,11 +2866,22 @@ extension CodexService {
         let messages = messagesByThread[threadId] ?? []
         let revision = messageRevisionByThread[threadId] ?? 0
         let activeTurnID = activeTurnIdByThread[threadId]
-        let isThreadRunning = activeTurnID != nil || runningThreadIDs.contains(threadId)
-        let stoppedTurnIDs = rebuildStoppedTurnIDs(for: threadId, messages: messages)
+        let isThreadRunning = threadHasActiveOrRunningTurn(threadId)
+        let projectionSourceMessages = snapshotProjectionSourceMessages(from: messages)
+        let stoppedTurnIDs = rebuildStoppedTurnIDs(for: threadId, messages: projectionSourceMessages)
         let latestTurnTerminalState = latestTurnTerminalStateByThread[threadId]
-        let projectedMessages = TurnTimelineReducer.project(messages: messages).messages
-        let repoRefreshSignal = buildRepoRefreshSignal(for: messages)
+        let projectedMessages = TurnTimelineReducer.project(messages: projectionSourceMessages).messages
+        let planMatchingMessages = messages.filter { $0.kind == .userInputPrompt }
+        let completedTurnIDs = Set(
+            projectedMessages.compactMap { message -> String? in
+                guard let turnId = message.turnId,
+                      terminalStateByTurnID[turnId] == .completed else {
+                    return nil
+                }
+                return turnId
+            }
+        )
+        let repoRefreshSignal = buildRepoRefreshSignal(for: projectionSourceMessages)
         latestRepoAffectingMessageSignalByThread[threadId] = repoRefreshSignal
         let assistantRevertStates = assistantRevertStates(
             for: threadId,
@@ -2509,19 +2896,32 @@ extension CodexService {
         state.activeTurnID = activeTurnID
         state.isThreadRunning = isThreadRunning
         state.latestTurnTerminalState = latestTurnTerminalState
+        state.completedTurnIDs = completedTurnIDs
         state.stoppedTurnIDs = stoppedTurnIDs
         state.repoRefreshSignal = repoRefreshSignal
         state.renderSnapshot = TurnTimelineRenderSnapshot(
             threadID: threadId,
             messages: projectedMessages,
+            planMatchingMessages: planMatchingMessages,
             timelineChangeToken: revision,
             activeTurnID: activeTurnID,
             isThreadRunning: isThreadRunning,
             latestTurnTerminalState: latestTurnTerminalState,
+            completedTurnIDs: completedTurnIDs,
             stoppedTurnIDs: stoppedTurnIDs,
             assistantRevertStatesByMessageID: assistantRevertStates,
             repoRefreshSignal: repoRefreshSignal
         )
+    }
+
+    // Bounds expensive render-only projection work to the recent transcript tail.
+    // The service still keeps the full raw history for sync, diff summaries, and persistence.
+    func snapshotProjectionSourceMessages(from messages: [CodexMessage]) -> [CodexMessage] {
+        guard messages.count > TurnTimelineProjectionPolicy.rawMessageLimit else {
+            return messages
+        }
+
+        return Array(messages.suffix(TurnTimelineProjectionPolicy.rawMessageLimit))
     }
 
     // Refreshes every known timeline state when repo-busy status changes across threads.

@@ -7,9 +7,10 @@
 import Foundation
 
 extension CodexService {
-    // Keeps sidebar/project loading focused on recent conversations without hiding
-    // other active project groups when the latest chats all belong to one repo.
-    var recentThreadListLimit: Int { 40 }
+    // Keeps sidebar/project loading focused on recent live conversations while
+    // retaining a smaller archived slice for restart/recovery flows.
+    var recentActiveThreadListLimit: Int { 70 }
+    var recentArchivedThreadListLimit: Int { 10 }
 
     // Encodes manual approval replies using the app-server decision object shape.
     func approvalDecisionResult(_ decision: String) -> JSONValue {
@@ -52,12 +53,13 @@ extension CodexService {
         isLoadingThreads = true
         defer { isLoadingThreads = false }
 
-        let effectiveLimit = limit ?? recentThreadListLimit
-        let activeThreads = try await fetchServerThreads(limit: effectiveLimit)
+        let activeLimit = limit ?? recentActiveThreadListLimit
+        let archivedLimit = limit ?? recentArchivedThreadListLimit
+        let activeThreads = try await fetchServerThreads(limit: activeLimit)
 
         var archivedThreads: [CodexThread] = []
         do {
-            archivedThreads = try await fetchServerThreads(limit: effectiveLimit, archived: true)
+            archivedThreads = try await fetchServerThreads(limit: archivedLimit, archived: true)
         } catch {
             debugSyncLog("thread/list archived fetch failed (non-fatal): \(error.localizedDescription)")
         }
@@ -134,12 +136,15 @@ extension CodexService {
                 if let runtimeOverride, !runtimeOverride.isEmpty {
                     applyThreadRuntimeOverride(runtimeOverride, to: thread.id)
                 }
+                // Mark the fresh thread as resumed before publishing it so the first
+                // render can skip the transient loading state while the empty composer
+                // is already the right answer.
+                resumedThreadIDs.insert(thread.id)
                 upsertThread(thread, treatAsServerState: true)
                 if let normalizedProjectPath = thread.normalizedProjectPath,
                    CodexThread.projectIconSystemName(for: normalizedProjectPath) == "arrow.triangle.branch" {
                     rememberAssociatedManagedWorktreePath(normalizedProjectPath, for: thread.id)
                 }
-                resumedThreadIDs.insert(thread.id)
                 activeThreadId = thread.id
                 return thread
             } catch {
@@ -515,6 +520,26 @@ extension CodexService {
         ])
     }
 
+    // Interrupts the active plan turn, only tearing down local prompt/session state once it is safe.
+    func cancelStructuredPlanSession(
+        requestID _: JSONValue,
+        turnId: String?,
+        threadId: String
+    ) async throws {
+        do {
+            try await interruptTurn(turnId: turnId, threadId: threadId)
+            removeAllStructuredUserInputPrompts(threadId: threadId)
+            resetPlanSessionState(for: threadId)
+        } catch let error as CodexServiceError {
+            if case .invalidInput = error {
+                removeAllStructuredUserInputPrompts(threadId: threadId)
+                resetPlanSessionState(for: threadId)
+                return
+            }
+            throw error
+        }
+    }
+
     // Falls back to a normal plan-mode user reply when the runtime asked clarifying
     // questions in plain text instead of emitting `item/tool/requestUserInput`.
     func submitInferredPlanQuestionnaireResponse(
@@ -772,63 +797,129 @@ extension CodexService {
             return nil
         }
 
+        if force {
+            forcedResumeEscalationThreadIDs.insert(threadId)
+        }
         if !force, resumedThreadIDs.contains(threadId) {
             return thread(for: threadId)
         }
+        let requestedSignature = CodexThreadResumeRequestSignature(
+            projectPath: CodexThreadStartProjectBinding.normalizedProjectPath(preferredProjectPath)
+                ?? thread(for: threadId)?.gitWorkingDirectory,
+            modelIdentifier: modelIdentifierOverride ?? runtimeModelIdentifierForTurn()
+        )
+        let refreshGeneration = currentPerThreadRefreshGeneration(for: threadId)
+        if let existingTask = threadResumeTaskByThreadID[threadId] {
+            if threadResumeRequestSignatureByThreadID[threadId] == requestedSignature {
+                return try await existingTask.value
+            }
 
-        var params: RPCObject = [
-            "threadId": .string(threadId),
-        ]
-        let resolvedProjectPath = CodexThreadStartProjectBinding.normalizedProjectPath(preferredProjectPath)
-            ?? thread(for: threadId)?.gitWorkingDirectory
-        if let workingDirectory = resolvedProjectPath {
-            params["cwd"] = .string(workingDirectory)
+            _ = try await existingTask.value
+            return try await ensureThreadResumed(
+                threadId: threadId,
+                force: force,
+                preferredProjectPath: preferredProjectPath,
+                modelIdentifierOverride: modelIdentifierOverride
+            )
         }
-        if let modelIdentifier = modelIdentifierOverride ?? runtimeModelIdentifierForTurn() {
-            params["model"] = .string(modelIdentifier)
-        }
-        let response = try await sendRequestWithSandboxFallback(method: "thread/resume", baseParams: params)
 
-        guard let resultObject = response.result?.objectValue else {
-            resumedThreadIDs.insert(threadId)
-            return nil
-        }
-
-        var resumedThread: CodexThread?
-        if let threadValue = resultObject["thread"],
-           var decodedThread = decodeModel(CodexThread.self, from: threadValue) {
-            decodedThread.syncState = .live
-            upsertThread(decodedThread, treatAsServerState: true)
-            resumedThread = decodedThread
-
-            if let threadObject = threadValue.objectValue {
-                let historyMessages = decodeMessagesFromThreadRead(threadId: threadId, threadObject: threadObject)
-                registerSubagentThreads(from: historyMessages, parentThreadId: threadId)
-                if !historyMessages.isEmpty {
-                    let existingMessages = messagesByThread[threadId] ?? []
-                    let activeThreadIDs = Set(activeTurnIdByThread.keys)
-                    let runningIDs = runningThreadIDs
-                    let merged = await Task.detached {
-                        Self.mergeHistoryMessages(existingMessages, historyMessages, activeThreadIDs: activeThreadIDs, runningThreadIDs: runningIDs)
-                    }.value
-                    // Forced resumes are used when reopening a running thread, so merge the
-                    // latest snapshot even mid-run and let mergeHistoryMessages preserve
-                    // existing streaming rows instead of waiting for the final block.
-                    if (force || !threadHasActiveOrRunningTurn(threadId) || existingMessages.isEmpty)
-                        && merged != existingMessages {
-                        messagesByThread[threadId] = merged
-                        persistMessages()
-                        updateCurrentOutput(for: threadId)
-                    }
+        let task = Task<CodexThread?, Error> { @MainActor in
+            defer {
+                // Ignore stale refreshes so an older task cannot clear newer state.
+                if isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) {
+                    threadResumeTaskByThreadID.removeValue(forKey: threadId)
+                    threadResumeRequestSignatureByThreadID.removeValue(forKey: threadId)
+                    forcedResumeEscalationThreadIDs.remove(threadId)
                 }
             }
-        } else if let index = threadIndex(for: threadId) {
-            threads[index].syncState = .live
+
+            var params: RPCObject = [
+                "threadId": .string(threadId),
+            ]
+            let resolvedProjectPath = requestedSignature.projectPath
+            if let workingDirectory = resolvedProjectPath {
+                params["cwd"] = .string(workingDirectory)
+            }
+            if let modelIdentifier = requestedSignature.modelIdentifier {
+                params["model"] = .string(modelIdentifier)
+            }
+            let response = try await sendRequestWithSandboxFallback(method: "thread/resume", baseParams: params)
+            guard !Task.isCancelled,
+                  isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) else {
+                throw CancellationError()
+            }
+
+            guard let resultObject = response.result?.objectValue else {
+                resumedThreadIDs.insert(threadId)
+                return nil
+            }
+
+            var resumedThread: CodexThread?
+            if let threadValue = resultObject["thread"],
+               var decodedThread = decodeModel(CodexThread.self, from: threadValue) {
+                decodedThread.syncState = .live
+                upsertThread(decodedThread, treatAsServerState: true)
+                resumedThread = decodedThread
+
+                if let threadObject = threadValue.objectValue {
+                    let historyMessages = decodeMessagesFromThreadRead(threadId: threadId, threadObject: threadObject)
+                    registerSubagentThreads(from: historyMessages, parentThreadId: threadId)
+                    if !historyMessages.isEmpty {
+                        let existingMessages = messagesByThread[threadId] ?? []
+                        let activeThreadIDs = Set(activeTurnIdByThread.keys)
+                        let runningIDs = runningThreadIDs
+                        let usedRecentWindow = threadHasActiveOrRunningTurn(threadId)
+                            && Self.shouldPreferRecentHistoryWindow(
+                                existingCount: existingMessages.count,
+                                historyCount: historyMessages.count
+                            )
+                        if usedRecentWindow {
+                            markThreadNeedingCanonicalHistoryReconcile(threadId)
+                        }
+                        let merged = try await mergeHistoryMessagesOffMainActor(
+                            existing: existingMessages,
+                            history: historyMessages,
+                            activeThreadIDs: activeThreadIDs,
+                            runningThreadIDs: runningIDs,
+                            preferRecentWindow: usedRecentWindow
+                        )
+                        guard !Task.isCancelled,
+                              isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) else {
+                            throw CancellationError()
+                        }
+                        let shouldForceMerge = force || forcedResumeEscalationThreadIDs.contains(threadId)
+                        // Forced resumes are used when reopening a running thread, so merge the
+                        // latest snapshot even mid-run and let mergeHistoryMessages preserve
+                        // existing streaming rows instead of waiting for the final block.
+                        if (shouldForceMerge || !threadHasActiveOrRunningTurn(threadId) || existingMessages.isEmpty)
+                            && merged != existingMessages {
+                            messagesByThread[threadId] = merged
+                            persistMessages()
+                            updateCurrentOutput(for: threadId)
+                        }
+                        if usedRecentWindow, !threadHasActiveOrRunningTurn(threadId) {
+                            scheduleCanonicalHistoryReconcileIfNeeded(for: threadId)
+                        } else if !threadHasActiveOrRunningTurn(threadId) {
+                            markThreadCanonicalHistoryReconciled(threadId)
+                        }
+                    }
+                }
+            } else if let index = threadIndex(for: threadId) {
+                threads[index].syncState = .live
+            }
+
+            guard !Task.isCancelled,
+                  isPerThreadRefreshCurrent(for: threadId, generation: refreshGeneration) else {
+                throw CancellationError()
+            }
+            hydratedThreadIDs.insert(threadId)
+            resumedThreadIDs.insert(threadId)
+            return resumedThread
         }
 
-        hydratedThreadIDs.insert(threadId)
-        resumedThreadIDs.insert(threadId)
-        return resumedThread
+        threadResumeTaskByThreadID[threadId] = task
+        threadResumeRequestSignatureByThreadID[threadId] = requestedSignature
+        return try await task.value
     }
 
     func isThreadMissingOnServer(_ threadId: String) async -> Bool {
@@ -855,39 +946,59 @@ extension CodexService {
             return false
         }
 
-        do {
-            let snapshot = try await readThreadTurnStateSnapshot(threadId: normalizedThreadID)
-
-            if let runningTurnID = snapshot.interruptibleTurnID {
-                markThreadAsRunning(normalizedThreadID)
-                setProtectedRunningFallback(false, for: normalizedThreadID)
-                setActiveTurnID(runningTurnID, for: normalizedThreadID)
-                threadIdByTurnID[runningTurnID] = normalizedThreadID
-                activeTurnId = runningTurnID
-                return true
-            }
-
-            if snapshot.hasInterruptibleTurnWithoutID {
-                markThreadAsRunning(normalizedThreadID)
-                setProtectedRunningFallback(true, for: normalizedThreadID)
-            } else {
-                clearRunningState(for: normalizedThreadID)
-            }
-
-            if let existingTurnID = activeTurnID(for: normalizedThreadID) {
-                setActiveTurnID(nil, for: normalizedThreadID)
-                if threadIdByTurnID[existingTurnID] == normalizedThreadID {
-                    threadIdByTurnID.removeValue(forKey: existingTurnID)
-                }
-                if activeTurnId == existingTurnID {
-                    activeTurnId = nil
-                }
-            }
-            return true
-        } catch {
-            debugSyncLog("in-flight turn refresh failed thread=\(normalizedThreadID): \(error.localizedDescription)")
-            return false
+        let refreshGeneration = currentPerThreadRefreshGeneration(for: normalizedThreadID)
+        if let existingTask = turnStateRefreshTaskByThreadID[normalizedThreadID] {
+            return await existingTask.value
         }
+
+        let task = Task<Bool, Never> { @MainActor in
+            defer {
+                if isPerThreadRefreshCurrent(for: normalizedThreadID, generation: refreshGeneration) {
+                    turnStateRefreshTaskByThreadID.removeValue(forKey: normalizedThreadID)
+                }
+            }
+
+            do {
+                let snapshot = try await readThreadTurnStateSnapshot(threadId: normalizedThreadID)
+                guard !Task.isCancelled,
+                      isPerThreadRefreshCurrent(for: normalizedThreadID, generation: refreshGeneration) else {
+                    return false
+                }
+
+                if let runningTurnID = snapshot.interruptibleTurnID {
+                    markThreadAsRunning(normalizedThreadID)
+                    setProtectedRunningFallback(false, for: normalizedThreadID)
+                    setActiveTurnID(runningTurnID, for: normalizedThreadID)
+                    threadIdByTurnID[runningTurnID] = normalizedThreadID
+                    activeTurnId = runningTurnID
+                    return true
+                }
+
+                if snapshot.hasInterruptibleTurnWithoutID {
+                    markThreadAsRunning(normalizedThreadID)
+                    setProtectedRunningFallback(true, for: normalizedThreadID)
+                } else {
+                    clearRunningState(for: normalizedThreadID)
+                }
+
+                if let existingTurnID = activeTurnID(for: normalizedThreadID) {
+                    setActiveTurnID(nil, for: normalizedThreadID)
+                    if threadIdByTurnID[existingTurnID] == normalizedThreadID {
+                        threadIdByTurnID.removeValue(forKey: existingTurnID)
+                    }
+                    if activeTurnId == existingTurnID {
+                        activeTurnId = nil
+                    }
+                }
+                return true
+            } catch {
+                debugSyncLog("in-flight turn refresh failed thread=\(normalizedThreadID): \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        turnStateRefreshTaskByThreadID[normalizedThreadID] = task
+        return await task.value
     }
 
     func sendTurnStart(
