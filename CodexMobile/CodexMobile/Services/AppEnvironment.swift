@@ -11,6 +11,7 @@ enum AppEnvironment {
     private static let revenueCatPublicAPIKeyInfoPlistKey = "REVENUECAT_PUBLIC_API_KEY"
     private static let revenueCatEntitlementNameInfoPlistKey = "REVENUECAT_ENTITLEMENT_NAME"
     private static let revenueCatDefaultOfferingIDInfoPlistKey = "REVENUECAT_DEFAULT_OFFERING_ID"
+    private static let purchasesUnlockedInfoPlistKey = "REMODEX_PURCHASES_UNLOCKED"
 
     // Open-source builds should provide an explicit relay instead of silently
     // pointing at a hosted service the user does not control.
@@ -36,6 +37,12 @@ enum AppEnvironment {
     // Mirrors the RevenueCat default offering ID used in the dashboard.
     static var revenueCatDefaultOfferingID: String {
         resolvedString(forInfoPlistKey: revenueCatDefaultOfferingIDInfoPlistKey) ?? "default"
+    }
+
+    // Lets local builds bypass broken purchase wiring while keeping the rest of
+    // the subscription-dependent UI in a consistent "already unlocked" state.
+    static var purchasesUnlocked: Bool {
+        resolvedBool(forInfoPlistKey: purchasesUnlockedInfoPlistKey) ?? false
     }
 
     // Legal links shown in the paywall footer and Settings.
@@ -64,5 +71,24 @@ private extension AppEnvironment {
         }
 
         return trimmedValue
+    }
+
+    static func resolvedBool(forInfoPlistKey key: String) -> Bool? {
+        if let rawValue = Bundle.main.object(forInfoDictionaryKey: key) as? Bool {
+            return rawValue
+        }
+
+        guard let rawValue = Bundle.main.object(forInfoDictionaryKey: key) as? String else {
+            return nil
+        }
+
+        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes":
+            return true
+        case "0", "false", "no":
+            return false
+        default:
+            return nil
+        }
     }
 }

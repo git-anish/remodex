@@ -47,20 +47,20 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		5D03133674F4AAC9F7795B99 /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = C09A76A62F4B8D7B003B3F3A /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = C09A76AD2F4B8D7B003B3F3A;
-			remoteInfo = CodexMobile;
-		};
-		E2BB2694093FF25EF91584CB /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = C09A76A62F4B8D7B003B3F3A /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = C09A76AD2F4B8D7B003B3F3A;
-			remoteInfo = CodexMobile;
-		};
+			5D03133674F4AAC9F7795B99 /* PBXContainerItemProxy */ = {
+				isa = PBXContainerItemProxy;
+				containerPortal = C09A76A62F4B8D7B003B3F3A /* Project object */;
+				proxyType = 1;
+				remoteGlobalIDString = C09A76AD2F4B8D7B003B3F3A;
+				remoteInfo = CodexMobile;
+			};
+			E2BB2694093FF25EF91584CB /* PBXContainerItemProxy */ = {
+				isa = PBXContainerItemProxy;
+				containerPortal = C09A76A62F4B8D7B003B3F3A /* Project object */;
+				proxyType = 1;
+				remoteGlobalIDString = C09A76AD2F4B8D7B003B3F3A;
+				remoteInfo = CodexMobile;
+			};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
@@ -69,7 +69,7 @@
 		2A6D4B8C1E3F507192A4B6C9 /* CodexStatusTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CodexStatusTests.swift; sourceTree = "<group>"; };
 		357D589B8C179934A884F8CC /* BridgeControlService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BridgeControlService.swift; sourceTree = "<group>"; };
 		3A1FC345ADD350213550F36C /* BridgeMenuBarStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BridgeMenuBarStore.swift; sourceTree = "<group>"; };
-		3B1A9C7D5E4F60718293A4B5 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = BuildSupport/Base.xcconfig; sourceTree = SOURCE_ROOT; };
+		3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = BuildSupport/Base.xcconfig; sourceTree = SOURCE_ROOT; };
 		4EEB36EBEA2A475AC9B30B1F /* TurnTimelineReducerTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TurnTimelineReducerTests.swift; sourceTree = "<group>"; };
 		53C1E3E027CF4B98453962A0 /* BridgeMenuBarViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BridgeMenuBarViews.swift; sourceTree = "<group>"; };
 		6880B31C08D19C3D55FC62F0 /* RemodexMenuBar-Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = "RemodexMenuBar-Info.plist"; sourceTree = "<group>"; };
@@ -109,8 +109,6 @@
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		C09A76B02F4B8D7B003B3F3A /* CodexMobile */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
-			exceptions = (
-			);
 			path = CodexMobile;
 			sourceTree = "<group>";
 		};
@@ -190,7 +188,6 @@
 			children = (
 				6880B31C08D19C3D55FC62F0 /* RemodexMenuBar-Info.plist */,
 			);
-			name = BuildSupport;
 			path = BuildSupport;
 			sourceTree = "<group>";
 		};
@@ -207,7 +204,7 @@
 		C07F2BEA2F63A38900DD8621 /* Recovered References */ = {
 			isa = PBXGroup;
 			children = (
-				3B1A9C7D5E4F60718293A4B5 /* Base.xcconfig */,
+				3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */,
 			);
 			name = "Recovered References";
 			sourceTree = "<group>";
@@ -279,7 +276,6 @@
 				3A1FC345ADD350213550F36C /* BridgeMenuBarStore.swift */,
 				53C1E3E027CF4B98453962A0 /* BridgeMenuBarViews.swift */,
 			);
-			name = RemodexMenuBar;
 			path = RemodexMenuBar;
 			sourceTree = SOURCE_ROOT;
 		};
@@ -339,9 +335,9 @@
 			productReference = FBC8EB1341C49A392A43BFB3 /* CodexMobileTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
-		C09A76AD2F4B8D7B003B3F3A /* CodexMobile */ = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = C09A76B92F4B8D7C003B3F3A /* Build configuration list for PBXNativeTarget "CodexMobile" */;
+			C09A76AD2F4B8D7B003B3F3A /* CodexMobile */ = {
+				isa = PBXNativeTarget;
+				buildConfigurationList = C09A76B92F4B8D7C003B3F3A /* Build configuration list for PBXNativeTarget "CodexMobile" */;
 			buildPhases = (
 				C09A76AA2F4B8D7B003B3F3A /* Sources */,
 				C09A76AB2F4B8D7B003B3F3A /* Frameworks */,
@@ -354,11 +350,11 @@
 			fileSystemSynchronizedGroups = (
 				C09A76B02F4B8D7B003B3F3A /* CodexMobile */,
 			);
-			name = CodexMobile;
-			productName = CodexMobile;
-			productReference = C09A76AE2F4B8D7B003B3F3A /* CodexMobile.app */;
-			productType = "com.apple.product-type.application";
-		};
+				name = CodexMobile;
+				productName = CodexMobile;
+				productReference = C09A76AE2F4B8D7B003B3F3A /* CodexMobile.app */;
+				productType = "com.apple.product-type.application";
+			};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -494,18 +490,18 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		AAE44F8D7AD2D1D62A7CE4B0 /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			name = CodexMobile;
-			target = C09A76AD2F4B8D7B003B3F3A /* CodexMobile */;
-			targetProxy = 5D03133674F4AAC9F7795B99 /* PBXContainerItemProxy */;
-		};
-		E45B44A48EB84FE175FC34D0 /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			name = CodexMobile;
-			target = C09A76AD2F4B8D7B003B3F3A /* CodexMobile */;
-			targetProxy = E2BB2694093FF25EF91584CB /* PBXContainerItemProxy */;
-		};
+			AAE44F8D7AD2D1D62A7CE4B0 /* PBXTargetDependency */ = {
+				isa = PBXTargetDependency;
+				name = CodexMobile;
+				target = C09A76AD2F4B8D7B003B3F3A /* CodexMobile */;
+				targetProxy = 5D03133674F4AAC9F7795B99 /* PBXContainerItemProxy */;
+			};
+			E45B44A48EB84FE175FC34D0 /* PBXTargetDependency */ = {
+				isa = PBXTargetDependency;
+				name = CodexMobile;
+				target = C09A76AD2F4B8D7B003B3F3A /* CodexMobile */;
+				targetProxy = E2BB2694093FF25EF91584CB /* PBXContainerItemProxy */;
+			};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -542,7 +538,7 @@
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				TEST_TARGET_NAME = CodexMobile;
+					TEST_TARGET_NAME = CodexMobile;
 			};
 			name = Debug;
 		};
@@ -560,7 +556,7 @@
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				TEST_TARGET_NAME = CodexMobile;
+					TEST_TARGET_NAME = CodexMobile;
 				VALIDATE_PRODUCT = YES;
 			};
 			name = Release;
@@ -708,7 +704,7 @@
 		};
 		C09A76BA2F4B8D7C003B3F3A /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* Base.xcconfig */;
+			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */;
 			buildSettings = {
 				APS_ENVIRONMENT = development;
 				ASSETCATALOG_COMPILER_APPICON_NAME = Remodex;
@@ -755,7 +751,7 @@
 		};
 		C09A76BB2F4B8D7C003B3F3A /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* Base.xcconfig */;
+			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */;
 			buildSettings = {
 				APS_ENVIRONMENT = production;
 				ASSETCATALOG_COMPILER_APPICON_NAME = Remodex;
@@ -802,7 +798,7 @@
 		};
 		F3FD411C7FC1B35EF716DE7C /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* Base.xcconfig */;
+			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = Remodex;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
@@ -836,7 +832,7 @@
 		};
 		FAEEA48258EA5647873C3AD6 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* Base.xcconfig */;
+			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = Remodex;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;

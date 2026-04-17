@@ -323,7 +323,14 @@ extension CodexService {
         case .manualTCP:
             return try await establishManualTCPWebSocketConnection(url: url, token: token, role: role)
         case .networkWebSocket:
-            return try await establishNWWebSocketConnection(url: url, token: token, role: role)
+            do {
+                return try await establishNWWebSocketConnection(url: url, token: token, role: role)
+            } catch {
+                codexLogPairingTransport(
+                    "NWConnection websocket failed; retrying with URLSessionWebSocketTask: \(urlSessionWebSocketDebugDescription(for: error))"
+                )
+                return try await establishURLSessionWebSocketConnection(url: url, token: token, role: role)
+            }
         }
     }
 
