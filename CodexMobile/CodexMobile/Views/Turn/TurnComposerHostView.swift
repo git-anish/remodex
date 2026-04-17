@@ -95,6 +95,7 @@ struct TurnComposerHostView: View {
             reasoningDisplayOptions: reasoningDisplayOptions
         )
         let runtimeActions = TurnComposerRuntimeActions.resolve(codex: codex)
+        let bridgeReadOnly = codex.bridgeControlSnapshot != nil && !codex.isWriterClient
 
         TurnComposerView(
             input: $viewModel.input,
@@ -103,7 +104,7 @@ struct TurnComposerHostView: View {
             autocompleteState: autocompleteState,
             remainingAttachmentSlots: viewModel.remainingAttachmentSlots,
             isComposerInteractionLocked: viewModel.isComposerInteractionLocked(activeTurnID: activeTurnID),
-            isSendDisabled: viewModel.isSendDisabled(isConnected: codex.isConnected, activeTurnID: activeTurnID),
+            isSendDisabled: bridgeReadOnly || viewModel.isSendDisabled(isConnected: codex.isConnected, activeTurnID: activeTurnID),
             isPlanModeArmed: viewModel.isPlanModeArmed,
             queuedCount: viewModel.queuedCount(codex: codex, threadID: thread.id),
             isQueuePaused: viewModel.isQueuePaused(codex: codex, threadID: thread.id),

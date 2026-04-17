@@ -7,8 +7,8 @@
 import CryptoKit
 import Foundation
 
-let codexSecureProtocolVersion = 1
-let codexPairingQRVersion = 2
+let codexSecureProtocolVersion = 2
+let codexPairingQRVersion = 3
 let codexSecureHandshakeTag = "remodex-e2ee-v1"
 let codexSecureHandshakeLabel = "client-auth"
 let codexSecureClockSkewToleranceSeconds: TimeInterval = 60
@@ -18,6 +18,12 @@ let codexTrustedSessionResolveClockSkewToleranceSeconds: TimeInterval = 90
 enum CodexSecureHandshakeMode: String, Codable, Sendable {
     case qrBootstrap = "qr_bootstrap"
     case trustedReconnect = "trusted_reconnect"
+}
+
+enum CodexRemoteClientType: String, Codable, Sendable {
+    case iphone
+    case ipad
+    case mac
 }
 
 enum CodexSecureConnectionState: Equatable, Sendable {
@@ -39,6 +45,8 @@ struct CodexPairingQRPayload: Codable, Sendable {
     let macDeviceId: String
     let macIdentityPublicKey: String
     let expiresAt: Int64
+    let clientType: CodexRemoteClientType?
+    let clientDisplayName: String?
 
     init(
         v: Int,
@@ -47,7 +55,9 @@ struct CodexPairingQRPayload: Codable, Sendable {
         sessionId: String,
         macDeviceId: String,
         macIdentityPublicKey: String,
-        expiresAt: Int64
+        expiresAt: Int64,
+        clientType: CodexRemoteClientType? = nil,
+        clientDisplayName: String? = nil
     ) {
         self.v = v
         self.relay = relay
@@ -56,6 +66,8 @@ struct CodexPairingQRPayload: Codable, Sendable {
         self.macDeviceId = macDeviceId
         self.macIdentityPublicKey = macIdentityPublicKey
         self.expiresAt = expiresAt
+        self.clientType = clientType
+        self.clientDisplayName = clientDisplayName
     }
 }
 
@@ -109,15 +121,19 @@ struct SecureClientHello: Codable, Sendable {
     let kind = "clientHello"
     let protocolVersion: Int
     let sessionId: String
+    let clientConnectionId: String
     let handshakeMode: CodexSecureHandshakeMode
     let phoneDeviceId: String
     let phoneIdentityPublicKey: String
     let phoneEphemeralPublicKey: String
     let clientNonce: String
+    let clientType: CodexRemoteClientType
+    let clientDisplayName: String
 }
 
 struct SecureServerHello: Codable, Sendable {
     let kind: String
+    let clientConnectionId: String?
     let protocolVersion: Int
     let sessionId: String
     let handshakeMode: CodexSecureHandshakeMode
@@ -133,6 +149,7 @@ struct SecureServerHello: Codable, Sendable {
 
 struct SecureClientAuth: Codable, Sendable {
     let kind = "clientAuth"
+    let clientConnectionId: String
     let sessionId: String
     let phoneDeviceId: String
     let keyEpoch: Int
@@ -141,6 +158,7 @@ struct SecureClientAuth: Codable, Sendable {
 
 struct SecureReadyMessage: Codable, Sendable {
     let kind: String
+    let clientConnectionId: String?
     let sessionId: String
     let keyEpoch: Int
     let macDeviceId: String
@@ -148,6 +166,7 @@ struct SecureReadyMessage: Codable, Sendable {
 
 struct SecureResumeState: Codable, Sendable {
     let kind = "resumeState"
+    let clientConnectionId: String
     let sessionId: String
     let keyEpoch: Int
     let lastAppliedBridgeOutboundSeq: Int
@@ -155,6 +174,7 @@ struct SecureResumeState: Codable, Sendable {
 
 struct SecureErrorMessage: Codable, Sendable {
     let kind: String
+    let clientConnectionId: String?
     let code: String
     let message: String
 }
@@ -166,6 +186,7 @@ struct SecureEnvelope: Codable, Sendable {
     let keyEpoch: Int
     let sender: String
     let counter: Int
+    let clientConnectionId: String?
     let ciphertext: String
     let tag: String
 }
@@ -224,6 +245,45 @@ struct CodexPendingHandshake {
     let transcriptBytes: Data
     let phoneEphemeralPrivateKey: Curve25519.KeyAgreement.PrivateKey
     let phoneDeviceId: String
+}
+
+struct CodexBridgeRuntimeSnapshot: Codable, Equatable, Sendable {
+    let model: String?
+    let reasoningEffort: String?
+    let serviceTier: String?
+    let source: String?
+}
+
+struct CodexBridgeTrustedDevice: Codable, Equatable, Identifiable, Sendable {
+    let deviceId: String
+    let identityPublicKey: String
+    let clientType: String?
+    let displayName: String?
+    let firstPairedAt: String?
+    let lastPairedAt: String?
+    let lastSeenAt: String?
+    let revokedAt: String?
+
+    var id: String { deviceId }
+}
+
+struct CodexBridgeActiveConnection: Codable, Equatable, Identifiable, Sendable {
+    let clientConnectionId: String
+    let deviceId: String
+    let clientType: String?
+    let displayName: String?
+    let connectedAt: Double?
+    let isWriter: Bool?
+
+    var id: String { clientConnectionId }
+}
+
+struct CodexBridgeControlSnapshot: Codable, Equatable, Sendable {
+    let macDeviceId: String?
+    let trustedDevices: [CodexBridgeTrustedDevice]
+    let activeConnections: [CodexBridgeActiveConnection]
+    let writer: CodexBridgeActiveConnection?
+    let runtime: CodexBridgeRuntimeSnapshot?
 }
 
 enum CodexSecureTransportError: LocalizedError {

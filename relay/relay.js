@@ -9,7 +9,6 @@ const { WebSocket } = require("ws");
 const CLEANUP_DELAY_MS = 60_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const CLOSE_CODE_SESSION_UNAVAILABLE = 4002;
-const CLOSE_CODE_IPHONE_REPLACED = 4003;
 const CLOSE_CODE_MAC_ABSENCE_BUFFER_FULL = 4004;
 const MAC_ABSENCE_GRACE_MS = 15_000;
 const TRUSTED_SESSION_RESOLVE_TAG = "remodex-trusted-session-resolve-v1";
@@ -17,7 +16,7 @@ const TRUSTED_SESSION_RESOLVE_SKEW_MS = 90_000;
 const SHORT_PAIRING_CODE_MIN_LENGTH = 8;
 const SHORT_PAIRING_CODE_MAX_LENGTH = 12;
 
-// In-memory session registry for one Mac host and one live iPhone client per session.
+// In-memory session registry for one Mac host and many concurrently connected clients per session.
 const sessions = new Map();
 const liveSessionsByMacDeviceId = new Map();
 const liveSessionsByPairingCode = new Map();
@@ -104,23 +103,6 @@ function setupRelay(
       registerLiveMacSession(session.macRegistration);
       console.log(`[relay] Mac connected -> ${relaySessionLogLabel(sessionId)}`);
     } else {
-      // Keep one live iPhone RPC client per session to avoid competing sockets.
-      for (const existingClient of session.clients) {
-        if (existingClient === ws) {
-          continue;
-        }
-        if (
-          existingClient.readyState === WebSocket.OPEN
-          || existingClient.readyState === WebSocket.CONNECTING
-        ) {
-          existingClient.close(
-            CLOSE_CODE_IPHONE_REPLACED,
-            "Replaced by newer iPhone connection"
-          );
-        }
-        session.clients.delete(existingClient);
-      }
-
       session.clients.add(ws);
       console.log(
         `[relay] iPhone connected -> ${relaySessionLogLabel(sessionId)} `
@@ -135,13 +117,13 @@ function setupRelay(
       }
 
       if (role === "mac") {
-        for (const client of session.clients) {
-          if (client.readyState === WebSocket.OPEN) {
-            client.send(msg);
-          }
-        }
+        routeMacMessageToClients(session, msg);
       } else if (session.mac?.readyState === WebSocket.OPEN) {
-        session.mac.send(msg);
+        const relayedMessage = relayAugmentClientMessage(session, ws, msg);
+        if (relayedMessage === null) {
+          return;
+        }
+        session.mac.send(relayedMessage);
       } else {
         // The relay cannot prove a buffered request really reached the bridge after
         // a reconnect, so fail fast with an explicit retry-required close instead
@@ -168,6 +150,10 @@ function setupRelay(
         }
       } else {
         session.clients.delete(ws);
+        notifyMacOfClientState(session, {
+          clientConnectionId: ws._relayClientConnectionId,
+          state: "disconnected",
+        });
         console.log(
           `[relay] iPhone disconnected -> ${relaySessionLogLabel(sessionId)} `
           + `(${session.clients.size} remaining)`
@@ -331,8 +317,11 @@ function resolveTrustedMacSession({
   }
 
   if (
-    liveSession.trustedPhoneDeviceId !== normalizedPhoneDeviceId
-    || liveSession.trustedPhonePublicKey !== normalizedPhoneIdentityPublicKey
+    !isTrustedDeviceRegistration(
+      liveSession.trustedDevices,
+      normalizedPhoneDeviceId,
+      normalizedPhoneIdentityPublicKey
+    )
   ) {
     throw createRelayError(403, "phone_not_trusted", "This iPhone is not trusted for the requested Mac.");
   }
@@ -487,8 +476,7 @@ function readMacRegistrationHeaders(headers, sessionId) {
     macDeviceId: readHeaderString(headers["x-mac-device-id"]),
     macIdentityPublicKey: readHeaderString(headers["x-mac-identity-public-key"]),
     displayName: readHeaderString(headers["x-machine-name"]),
-    trustedPhoneDeviceId: readHeaderString(headers["x-trusted-phone-device-id"]),
-    trustedPhonePublicKey: readHeaderString(headers["x-trusted-phone-public-key"]),
+    trustedDevices: safeParseJSON(readHeaderString(headers["x-trusted-devices-json"])),
     pairingCode: readHeaderString(headers["x-pairing-code"]),
     pairingVersion: readHeaderString(headers["x-pairing-version"]),
     pairingExpiresAt: readHeaderString(headers["x-pairing-expires-at"]),
@@ -501,12 +489,120 @@ function normalizeMacRegistration(registration, sessionId) {
     macDeviceId: normalizeNonEmptyString(registration?.macDeviceId),
     macIdentityPublicKey: normalizeNonEmptyString(registration?.macIdentityPublicKey),
     displayName: normalizeNonEmptyString(registration?.displayName),
-    trustedPhoneDeviceId: normalizeNonEmptyString(registration?.trustedPhoneDeviceId),
-    trustedPhonePublicKey: normalizeNonEmptyString(registration?.trustedPhonePublicKey),
+    trustedDevices: normalizeTrustedDevices(registration?.trustedDevices),
     pairingCode: normalizeShortPairingCode(registration?.pairingCode),
     pairingVersion: normalizePositiveInteger(registration?.pairingVersion),
     pairingExpiresAt: normalizePositiveInteger(registration?.pairingExpiresAt),
   };
+}
+
+function routeMacMessageToClients(session, rawMessage) {
+  const parsed = safeParseJSON(rawMessage);
+  const targetClientConnectionId = normalizeNonEmptyString(parsed?.clientConnectionId);
+  if (targetClientConnectionId) {
+    for (const client of session.clients) {
+      if (client.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      if (client._relayClientConnectionId !== targetClientConnectionId) {
+        continue;
+      }
+      client.send(rawMessage);
+    }
+    return;
+  }
+
+  for (const client of session.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(rawMessage);
+    }
+  }
+}
+
+function relayAugmentClientMessage(session, ws, rawMessage) {
+  const parsed = safeParseJSON(rawMessage);
+  if (!parsed || typeof parsed !== "object") {
+    return rawMessage;
+  }
+
+  if (parsed.kind === "clientHello") {
+    const clientConnectionId = normalizeNonEmptyString(parsed.clientConnectionId)
+      || normalizeNonEmptyString(parsed.phoneDeviceId);
+    if (clientConnectionId) {
+      const previousConnectionId = ws._relayClientConnectionId;
+      ws._relayClientConnectionId = clientConnectionId;
+      ws._relayClientType = normalizeNonEmptyString(parsed.clientType);
+      ws._relayClientDisplayName = normalizeNonEmptyString(parsed.clientDisplayName);
+      ws._relayPhoneDeviceId = normalizeNonEmptyString(parsed.phoneDeviceId);
+      ws._relayPhoneIdentityPublicKey = normalizeNonEmptyString(parsed.phoneIdentityPublicKey);
+      if (previousConnectionId !== clientConnectionId) {
+        notifyMacOfClientState(session, {
+          clientConnectionId,
+          deviceId: ws._relayPhoneDeviceId,
+          clientType: ws._relayClientType,
+          displayName: ws._relayClientDisplayName,
+          state: "connected",
+        });
+      }
+    }
+  }
+
+  return JSON.stringify({
+    ...parsed,
+    clientConnectionId: ws._relayClientConnectionId
+      || normalizeNonEmptyString(parsed.clientConnectionId)
+      || normalizeNonEmptyString(parsed.phoneDeviceId),
+  });
+}
+
+function notifyMacOfClientState(session, {
+  clientConnectionId,
+  deviceId = "",
+  clientType = "",
+  displayName = "",
+  state = "",
+} = {}) {
+  if (!session?.mac || session.mac.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  const normalizedClientConnectionId = normalizeNonEmptyString(clientConnectionId);
+  const normalizedState = normalizeNonEmptyString(state);
+  if (!normalizedClientConnectionId || !normalizedState) {
+    return;
+  }
+
+  session.mac.send(JSON.stringify({
+    kind: "relayClientState",
+    clientConnectionId: normalizedClientConnectionId,
+    state: normalizedState,
+    deviceId: normalizeNonEmptyString(deviceId),
+    clientType: normalizeNonEmptyString(clientType),
+    displayName: normalizeNonEmptyString(displayName),
+  }));
+}
+
+function normalizeTrustedDevices(rawTrustedDevices) {
+  if (!Array.isArray(rawTrustedDevices)) {
+    return [];
+  }
+
+  return rawTrustedDevices
+    .map((device) => ({
+      deviceId: normalizeNonEmptyString(device?.deviceId),
+      identityPublicKey: normalizeNonEmptyString(device?.identityPublicKey),
+      clientType: normalizeNonEmptyString(device?.clientType),
+      displayName: normalizeNonEmptyString(device?.displayName),
+      revokedAt: normalizeNonEmptyString(device?.revokedAt),
+    }))
+    .filter((device) => device.deviceId && device.identityPublicKey && !device.revokedAt);
+}
+
+function isTrustedDeviceRegistration(trustedDevices, deviceId, identityPublicKey) {
+  return normalizeTrustedDevices(trustedDevices).some((device) => (
+    device.deviceId === deviceId
+    && device.identityPublicKey === identityPublicKey
+  ));
 }
 
 function buildTrustedSessionResolveBytes({

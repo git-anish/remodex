@@ -19,6 +19,8 @@ struct BridgeMenuBarContentView: View {
                 headerSection
                 if store.isCLIAvailable {
                     statusSection
+                    controlSection
+                    runtimeSection
                     relaySection
                     commandSection
                     qrSection
@@ -130,6 +132,91 @@ struct BridgeMenuBarContentView: View {
                 CompactActionButton("Defaults", style: .secondary) {
                     relayDraft = ""
                     store.clearRelayOverride()
+                }
+            }
+        }
+        .padding(12)
+        .background(cardFill, in: cardShape)
+        .overlay(cardBorder)
+    }
+
+    private var controlSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Devices")
+
+            if let controlState = store.snapshot?.effectiveControlState {
+                LabelValueRow(
+                    label: "Writer",
+                    value: controlState.writer?.displayName ?? controlState.writer?.deviceId ?? "None"
+                )
+                LabelValueRow(
+                    label: "Active",
+                    value: "\(controlState.activeConnections.count)"
+                )
+                LabelValueRow(
+                    label: "Trusted",
+                    value: "\(controlState.trustedDevices.count)"
+                )
+
+                ForEach(controlState.activeConnections.prefix(3)) { connection in
+                    LabelValueRow(
+                        label: connection.isWriter == true ? "Writer" : (connection.clientType ?? "Client").capitalized,
+                        value: connection.displayName ?? connection.deviceId
+                    )
+                }
+
+                ForEach(controlState.trustedDevices.prefix(4)) { device in
+                    HStack(spacing: 6) {
+                        LabelValueRow(
+                            label: device.clientType?.capitalized ?? "Device",
+                            value: device.displayName ?? device.deviceId
+                        )
+                        Spacer()
+                        CompactActionButton("Revoke", style: .destructive) {
+                            store.revokeTrustedDevice(device.deviceId)
+                        }
+                    }
+                }
+
+                if !controlState.trustedDevices.isEmpty {
+                    CompactActionButton("Revoke All", style: .destructive) {
+                        store.revokeAllTrustedDevices()
+                    }
+                }
+            } else {
+                Text("No live bridge control snapshot yet.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(12)
+        .background(cardFill, in: cardShape)
+        .overlay(cardBorder)
+    }
+
+    private var runtimeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Runtime")
+
+            if let runtime = store.snapshot?.effectiveRuntimeSnapshot {
+                LabelValueRow(label: "Model", value: runtime.model ?? "Automatic")
+                LabelValueRow(label: "Reasoning", value: runtime.reasoningEffort ?? "Automatic")
+                LabelValueRow(label: "Tier", value: runtime.serviceTier ?? "Default")
+            } else {
+                Text("No host runtime snapshot available yet.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+
+            HStack(spacing: 6) {
+                CompactActionButton("5.4 High", style: .primary) {
+                    store.updateRuntimeConfig(model: "gpt-5.4", reasoningEffort: "high", serviceTier: nil)
+                }
+                CompactActionButton("5.4 Med", style: .secondary) {
+                    store.updateRuntimeConfig(model: "gpt-5.4", reasoningEffort: "medium", serviceTier: nil)
+                }
+                CompactActionButton("5.3", style: .secondary) {
+                    store.updateRuntimeConfig(model: "gpt-5.3-codex", reasoningEffort: "medium", serviceTier: nil)
                 }
             }
         }

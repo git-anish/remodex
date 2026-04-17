@@ -32,7 +32,11 @@ const { createPushNotificationServiceClient } = require("./push-notification-ser
 const { createPushNotificationTracker } = require("./push-notification-tracker");
 const {
   loadOrCreateBridgeDeviceState,
+  listTrustedDevices,
+  readBridgeDeviceState,
   rememberLastSeenPhoneAppVersion,
+  revokeAllTrustedDevices,
+  revokeTrustedDevice,
   resolveBridgeRelaySession,
 } = require("./secure-device-state");
 const { createBridgeSecureTransport } = require("./secure-transport");
@@ -50,6 +54,7 @@ const execFileAsync = promisify(execFile);
 const RELAY_WATCHDOG_PING_INTERVAL_MS = 10_000;
 const RELAY_WATCHDOG_STALE_AFTER_MS = 25_000;
 const BRIDGE_STATUS_HEARTBEAT_INTERVAL_MS = 5_000;
+const BRIDGE_CONTROL_POLL_INTERVAL_MS = 2_000;
 const STALE_RELAY_STATUS_MESSAGE = "Relay heartbeat stalled; reconnect pending.";
 const RELAY_HISTORY_IMAGE_REFERENCE_URL = "remodex://history-image-elided";
 function startBridge({
@@ -142,14 +147,35 @@ function startBridge({
     requestId: null,
     startedAt: 0,
   };
+  const forwardedRequestTargetsById = new Map();
+  const activeClientConnections = new Map();
+  let writerLeaseClientConnectionId = "";
+  let controlPollTimer = null;
+  let lastTrustedDevicesDigest = "";
+  let lastPersistedRuntimeConfigDigest = "";
+  let runtimeConfig = readPersistedRuntimeConfig(config);
   const secureTransport = createBridgeSecureTransport({
     sessionId,
     relayUrl: relayBaseUrl,
     relayHeaders: config.relayHeaders,
     deviceState,
-    onTrustedPhoneUpdate(nextDeviceState) {
+    onTrustedDeviceUpdate(nextDeviceState) {
       deviceState = nextDeviceState;
       sendRelayRegistrationUpdate(nextDeviceState);
+      syncTrustedDevicesFromDeviceState(nextDeviceState);
+      broadcastBridgeControlState();
+    },
+    onClientSessionReady(clientSession) {
+      activeClientConnections.set(clientSession.clientConnectionId, clientSession);
+      if (!writerLeaseClientConnectionId) {
+        writerLeaseClientConnectionId = clientSession.clientConnectionId;
+      }
+      broadcastBridgeControlState();
+    },
+    onClientSessionClosed(clientSession) {
+      activeClientConnections.delete(clientSession.clientConnectionId);
+      promoteWriterIfNeeded(clientSession.clientConnectionId);
+      broadcastBridgeControlState();
     },
   });
   // Keeps one stable sender identity across reconnects so buffered replay state
@@ -183,6 +209,7 @@ function startBridge({
     logPrefix: "[remodex]",
   });
   startBridgeStatusHeartbeat();
+  startBridgeControlPolling();
   publishBridgeStatus({
     state: "starting",
     connectionStatus: "starting",
@@ -250,6 +277,178 @@ function startBridge({
 
     clearInterval(statusHeartbeatTimer);
     statusHeartbeatTimer = null;
+  }
+
+  function startBridgeControlPolling() {
+    if (controlPollTimer) {
+      return;
+    }
+
+    syncTrustedDevicesFromDeviceState(deviceState);
+    syncRuntimeConfigFromDisk();
+    controlPollTimer = setInterval(() => {
+      if (isShuttingDown) {
+        clearBridgeControlPolling();
+        return;
+      }
+      syncTrustedDevicesFromDisk();
+      syncRuntimeConfigFromDisk();
+    }, BRIDGE_CONTROL_POLL_INTERVAL_MS);
+    controlPollTimer.unref?.();
+  }
+
+  function clearBridgeControlPolling() {
+    if (!controlPollTimer) {
+      return;
+    }
+
+    clearInterval(controlPollTimer);
+    controlPollTimer = null;
+  }
+
+  function syncTrustedDevicesFromDisk() {
+    const nextDeviceState = readBridgeDeviceState() || deviceState;
+    syncTrustedDevicesFromDeviceState(nextDeviceState);
+  }
+
+  function syncTrustedDevicesFromDeviceState(nextDeviceState) {
+    const nextDigest = JSON.stringify(listTrustedDevices(nextDeviceState));
+    deviceState = nextDeviceState;
+    secureTransport.refreshDeviceState(nextDeviceState);
+    pruneDisconnectedClientConnections();
+    if (nextDigest === lastTrustedDevicesDigest) {
+      return;
+    }
+    lastTrustedDevicesDigest = nextDigest;
+    promoteWriterIfNeeded();
+  }
+
+  function syncRuntimeConfigFromDisk() {
+    const nextRuntimeConfig = readPersistedRuntimeConfig(readDaemonConfig() || config);
+    const nextDigest = JSON.stringify(nextRuntimeConfig);
+    if (nextDigest === lastPersistedRuntimeConfigDigest) {
+      return;
+    }
+    lastPersistedRuntimeConfigDigest = nextDigest;
+    runtimeConfig = nextRuntimeConfig;
+    broadcastRuntimeConfig();
+  }
+
+  function persistRuntimeConfig(nextRuntimeConfig) {
+    runtimeConfig = normalizeRuntimeConfig(nextRuntimeConfig);
+    lastPersistedRuntimeConfigDigest = JSON.stringify(runtimeConfig);
+    writeDaemonConfig({
+      ...(readDaemonConfig() || {}),
+      runtimeModel: runtimeConfig.model,
+      runtimeReasoningEffort: runtimeConfig.reasoningEffort,
+      runtimeServiceTier: runtimeConfig.serviceTier,
+      runtimeSource: runtimeConfig.source,
+    });
+  }
+
+  function pruneDisconnectedClientConnections() {
+    const activeClientIds = new Set(
+      secureTransport.listActiveSecureClients().map((client) => client.clientConnectionId)
+    );
+    for (const clientConnectionId of activeClientConnections.keys()) {
+      if (!activeClientIds.has(clientConnectionId)) {
+        activeClientConnections.delete(clientConnectionId);
+      }
+    }
+  }
+
+  function promoteWriterIfNeeded(preferredRemovalId = "") {
+    if (writerLeaseClientConnectionId && activeClientConnections.has(writerLeaseClientConnectionId)) {
+      if (preferredRemovalId && writerLeaseClientConnectionId === preferredRemovalId) {
+        writerLeaseClientConnectionId = "";
+      } else {
+        return;
+      }
+    }
+
+    const nextWriter = connectedClientsOrdered()[0];
+    writerLeaseClientConnectionId = nextWriter?.clientConnectionId || "";
+  }
+
+  function connectedClientsOrdered() {
+    pruneDisconnectedClientConnections();
+    return Array.from(activeClientConnections.values())
+      .filter((client) => getTrustedDeviceRecord(client.deviceId))
+      .sort((left, right) => left.connectedAt - right.connectedAt);
+  }
+
+  function getTrustedDeviceRecord(deviceId) {
+    const trustedDevices = listTrustedDevices(deviceState);
+    return trustedDevices.find((device) => device.deviceId === deviceId) || null;
+  }
+
+  function normalizeRuntimeConfig(nextRuntimeConfig) {
+    const model = readString(nextRuntimeConfig?.model);
+    const reasoningEffort = readString(nextRuntimeConfig?.reasoningEffort);
+    const serviceTier = readString(nextRuntimeConfig?.serviceTier);
+    return {
+      model,
+      reasoningEffort,
+      serviceTier,
+      source: readString(nextRuntimeConfig?.source) || "bridge",
+    };
+  }
+
+  function runtimeSnapshotPayload() {
+    return {
+      model: runtimeConfig.model,
+      reasoningEffort: runtimeConfig.reasoningEffort,
+      serviceTier: runtimeConfig.serviceTier,
+      source: runtimeConfig.source,
+    };
+  }
+
+  function bridgeControlSnapshot() {
+    const trustedDevices = listTrustedDevices(deviceState);
+    const activeConnections = connectedClientsOrdered().map((client) => ({
+      clientConnectionId: client.clientConnectionId,
+      deviceId: client.deviceId,
+      clientType: client.clientType,
+      displayName: client.displayName,
+      connectedAt: client.connectedAt,
+      isWriter: client.clientConnectionId === writerLeaseClientConnectionId,
+    }));
+    const writer = activeConnections.find((client) => client.isWriter) || null;
+    return {
+      macDeviceId: deviceState.macDeviceId,
+      trustedDevices,
+      activeConnections,
+      writer,
+      runtime: runtimeSnapshotPayload(),
+    };
+  }
+
+  function broadcastBridgeControlState() {
+    promoteWriterIfNeeded();
+    const payload = bridgeControlSnapshot();
+    sendApplicationResponse(JSON.stringify({
+      method: "bridge/control/updated",
+      params: payload,
+    }));
+    publishBridgeStatus(lastPublishedBridgeStatus || {
+      state: "running",
+      connectionStatus: lastConnectionStatus || "connected",
+      pid: process.pid,
+      lastError: "",
+    });
+  }
+
+  function broadcastRuntimeConfig() {
+    sendApplicationResponse(JSON.stringify({
+      method: "bridge/runtime/updated",
+      params: runtimeSnapshotPayload(),
+    }));
+    publishBridgeStatus(lastPublishedBridgeStatus || {
+      state: "running",
+      connectionStatus: lastConnectionStatus || "connected",
+      pid: process.pid,
+      lastError: "",
+    });
   }
 
   // Tracks relay liveness locally so sleep/wake zombie sockets can be force-reconnected.
@@ -326,6 +525,7 @@ function startBridge({
         clearReconnectTimer();
         clearRelayWatchdog();
         clearBridgeStatusHeartbeat();
+        clearBridgeControlPolling();
       });
       return;
     }
@@ -368,19 +568,24 @@ function startBridge({
       logConnectionStatus("connected");
       secureTransport.bindLiveSendWireMessage(sendRelayWireMessage);
       sendRelayRegistrationUpdate(deviceState);
+      broadcastBridgeControlState();
+      broadcastRuntimeConfig();
     });
 
     nextSocket.on("message", (data) => {
       markRelayActivity();
       const message = typeof data === "string" ? data : data.toString("utf8");
+      if (handleRelayControlMessage(message)) {
+        return;
+      }
       if (secureTransport.handleIncomingWireMessage(message, {
         sendControlMessage(controlMessage) {
           if (nextSocket.readyState === WebSocket.OPEN) {
             nextSocket.send(JSON.stringify(controlMessage));
           }
         },
-        onApplicationMessage(plaintextMessage) {
-          handleApplicationMessage(plaintextMessage);
+        onApplicationMessage(plaintextMessage, metadata) {
+          handleApplicationMessage(plaintextMessage, metadata);
         },
       })) {
         return;
@@ -438,15 +643,25 @@ function startBridge({
     desktopRefresher.handleOutbound(message);
     pushNotificationTracker.handleOutbound(message);
     rememberThreadFromMessage("codex", message);
+    const parsedMessage = safeParseJSON(message);
+    const responseId = parsedMessage?.id != null ? String(parsedMessage.id) : "";
+    const targetClientConnectionId = responseId
+      ? normalizeNonEmptyString(forwardedRequestTargetsById.get(responseId))
+      : "";
+    if (responseId) {
+      forwardedRequestTargetsById.delete(responseId);
+    }
     secureTransport.queueOutboundApplicationMessage(
       sanitizeRelayBoundCodexMessage(message),
-      sendRelayWireMessage
+      sendRelayWireMessage,
+      { clientConnectionId: targetClientConnectionId }
     );
   });
 
   codex.onClose(() => {
     clearRelayWatchdog();
     clearBridgeStatusHeartbeat();
+    clearBridgeControlPolling();
     logConnectionStatus("disconnected");
     publishBridgeStatus({
       state: "stopped",
@@ -462,6 +677,7 @@ function startBridge({
     desktopRefresher.handleTransportReset();
     failBridgeManagedCodexRequests(new Error("Codex transport closed before the bridge request completed."));
     forwardedRequestMethodsById.clear();
+    forwardedRequestTargetsById.clear();
     if (socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) {
       socket.close();
     }
@@ -473,6 +689,7 @@ function startBridge({
     clearReconnectTimer();
     clearRelayWatchdog();
     clearBridgeStatusHeartbeat();
+    clearBridgeControlPolling();
   }));
   process.on("SIGTERM", () => shutdown(codex, () => socket, () => {
     isShuttingDown = true;
@@ -480,29 +697,81 @@ function startBridge({
     clearReconnectTimer();
     clearRelayWatchdog();
     clearBridgeStatusHeartbeat();
+    clearBridgeControlPolling();
   }));
 
   // Routes decrypted app payloads through the same bridge handlers as before.
-  function handleApplicationMessage(rawMessage) {
-    if (handleBridgeManagedHandshakeMessage(rawMessage)) {
+  function handleRelayControlMessage(rawMessage) {
+    const parsed = safeParseJSON(rawMessage);
+    if (!parsed || typeof parsed !== "object") {
+      return false;
+    }
+
+    if (parsed.kind !== "relayClientState") {
+      return false;
+    }
+
+    const clientConnectionId = normalizeNonEmptyString(parsed.clientConnectionId);
+    if (!clientConnectionId) {
+      return true;
+    }
+
+    if (parsed.state === "connected") {
+      const existing = activeClientConnections.get(clientConnectionId);
+      activeClientConnections.set(clientConnectionId, {
+        clientConnectionId,
+        deviceId: normalizeNonEmptyString(parsed.deviceId),
+        clientType: normalizeNonEmptyString(parsed.clientType) || existing?.clientType || "iphone",
+        displayName: normalizeNonEmptyString(parsed.displayName) || existing?.displayName || "",
+        connectedAt: existing?.connectedAt || Date.now(),
+      });
+    } else if (parsed.state === "disconnected") {
+      activeClientConnections.delete(clientConnectionId);
+      secureTransport.removeClientSession(clientConnectionId);
+      promoteWriterIfNeeded(clientConnectionId);
+    }
+
+    broadcastBridgeControlState();
+    return true;
+  }
+
+  function handleApplicationMessage(rawMessage, clientMetadata = {}) {
+    const requestTarget = normalizedRequestTarget(rawMessage, clientMetadata);
+    if (handleBridgeManagedHandshakeMessage(rawMessage, requestTarget)) {
       return;
     }
-    if (handleBridgeManagedAccountRequest(rawMessage, sendApplicationResponse)) {
+    if (handleBridgeManagedControlRequest(rawMessage, requestTarget)) {
       return;
     }
-    if (voiceHandler.handleVoiceRequest(rawMessage, sendApplicationResponse)) {
+    if (handleBridgeManagedAccountRequest(rawMessage, requestTarget)) {
       return;
     }
-    if (handleThreadContextRequest(rawMessage, sendApplicationResponse)) {
+    if (enforceWriterLeaseIfNeeded(rawMessage, requestTarget)) {
       return;
     }
-    if (handleWorkspaceRequest(rawMessage, sendApplicationResponse)) {
+    if (voiceHandler.handleVoiceRequest(rawMessage, (responseMessage) => {
+      sendApplicationResponse(responseMessage, requestTarget);
+    })) {
       return;
     }
-    if (notificationsHandler.handleNotificationsRequest(rawMessage, sendApplicationResponse)) {
+    if (handleThreadContextRequest(rawMessage, (responseMessage) => {
+      sendApplicationResponse(responseMessage, requestTarget);
+    })) {
       return;
     }
-    if (handleDesktopRequest(rawMessage, sendApplicationResponse, {
+    if (handleWorkspaceRequest(rawMessage, (responseMessage) => {
+      sendApplicationResponse(responseMessage, requestTarget);
+    })) {
+      return;
+    }
+    if (notificationsHandler.handleNotificationsRequest(rawMessage, (responseMessage) => {
+      sendApplicationResponse(responseMessage, requestTarget);
+    })) {
+      return;
+    }
+    if (handleDesktopRequest(rawMessage, (responseMessage) => {
+      sendApplicationResponse(responseMessage, requestTarget);
+    }, {
       bundleId: config.codexBundleId,
       appPath: config.codexAppPath,
       readBridgePreferences,
@@ -510,26 +779,32 @@ function startBridge({
     })) {
       return;
     }
-    if (handleGitRequest(rawMessage, sendApplicationResponse)) {
+    if (handleGitRequest(rawMessage, (responseMessage) => {
+      sendApplicationResponse(responseMessage, requestTarget);
+    })) {
       return;
     }
     desktopRefresher.handleInbound(rawMessage);
     rolloutLiveMirror?.observeInbound(rawMessage);
-    rememberForwardedRequestMethod(rawMessage);
+    rememberForwardedRequestMethod(rawMessage, requestTarget.clientConnectionId);
     rememberThreadFromMessage("phone", rawMessage);
     codex.send(rawMessage);
   }
 
   // Encrypts bridge-generated responses instead of letting the relay see plaintext.
-  function sendApplicationResponse(rawMessage) {
-    secureTransport.queueOutboundApplicationMessage(rawMessage, sendRelayWireMessage);
+  function sendApplicationResponse(rawMessage, { clientConnectionId = "" } = {}) {
+    secureTransport.queueOutboundApplicationMessage(
+      rawMessage,
+      sendRelayWireMessage,
+      { clientConnectionId: normalizeNonEmptyString(clientConnectionId) }
+    );
   }
 
   // ─── Bridge-owned auth snapshot ─────────────────────────────
 
   // Handles the bridge-owned auth status wrappers without exposing tokens to the phone.
   // This dispatcher stays synchronous so non-account messages can continue down the normal routing chain.
-  function handleBridgeManagedAccountRequest(rawMessage, sendResponse) {
+  function handleBridgeManagedAccountRequest(rawMessage, requestTarget = {}) {
     let parsed = null;
     try {
       parsed = JSON.parse(rawMessage);
@@ -550,12 +825,15 @@ function startBridge({
     readBridgeManagedAccountResult(method, parsed.params || {})
       .then((result) => {
         if (shouldRespond) {
-          sendResponse(JSON.stringify({ id: requestId, result }));
+          sendApplicationResponse(JSON.stringify({ id: requestId, result }), requestTarget);
         }
       })
       .catch((error) => {
         if (shouldRespond) {
-          sendResponse(createJsonRpcErrorResponse(requestId, error, "auth_status_failed"));
+          sendApplicationResponse(
+            createJsonRpcErrorResponse(requestId, error, "auth_status_failed"),
+            requestTarget
+          );
         }
       });
 
@@ -656,7 +934,182 @@ function startBridge({
     });
   }
 
-  function rememberForwardedRequestMethod(rawMessage) {
+  function normalizedRequestTarget(rawMessage, clientMetadata = {}) {
+    const parsed = safeParseJSON(rawMessage);
+    const requestId = parsed?.id != null ? String(parsed.id) : "";
+    const method = normalizeNonEmptyString(parsed?.method);
+    return {
+      clientConnectionId: normalizeNonEmptyString(clientMetadata.clientConnectionId),
+      requestId,
+      method,
+    };
+  }
+
+  function handleBridgeManagedControlRequest(rawMessage, requestTarget = {}) {
+    const parsed = safeParseJSON(rawMessage);
+    const method = normalizeNonEmptyString(parsed?.method);
+    const requestId = parsed?.id;
+    if (!method) {
+      return false;
+    }
+
+    if (method === "bridge/control/status/read") {
+      if (requestId != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: requestId,
+          result: bridgeControlSnapshot(),
+        }), requestTarget);
+      }
+      return true;
+    }
+
+    if (method === "bridge/control/takeover") {
+      if (requestTarget.clientConnectionId) {
+        writerLeaseClientConnectionId = requestTarget.clientConnectionId;
+        broadcastBridgeControlState();
+      }
+      if (requestId != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: requestId,
+          result: {
+            ok: true,
+            writerClientConnectionId: writerLeaseClientConnectionId,
+          },
+        }), requestTarget);
+      }
+      return true;
+    }
+
+    if (method === "bridge/trusted-devices/revoke") {
+      const deviceId = readString(parsed?.params?.deviceId) || readString(parsed?.params?.device_id);
+      if (deviceId) {
+        deviceState = revokeTrustedDevice(deviceState, deviceId);
+        secureTransport.refreshDeviceState(deviceState);
+        syncTrustedDevicesFromDeviceState(deviceState);
+        broadcastBridgeControlState();
+      }
+      if (requestId != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: requestId,
+          result: {
+            ok: true,
+            trustedDevices: listTrustedDevices(deviceState),
+          },
+        }), requestTarget);
+      }
+      return true;
+    }
+
+    if (method === "bridge/trusted-devices/revoke-all") {
+      deviceState = revokeAllTrustedDevices(deviceState);
+      secureTransport.refreshDeviceState(deviceState);
+      syncTrustedDevicesFromDeviceState(deviceState);
+      writerLeaseClientConnectionId = "";
+      broadcastBridgeControlState();
+      if (requestId != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: requestId,
+          result: {
+            ok: true,
+            trustedDevices: listTrustedDevices(deviceState),
+          },
+        }), requestTarget);
+      }
+      return true;
+    }
+
+    if (method === "config/read" || method === "bridge/runtime/read") {
+      if (requestId != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: requestId,
+          result: runtimeSnapshotPayload(),
+        }), requestTarget);
+      }
+      return true;
+    }
+
+    if (method === "config/write" || method === "bridge/runtime/write") {
+      const nextParams = parsed?.params && typeof parsed.params === "object" ? parsed.params : {};
+      const nextRuntimeConfig = normalizeRuntimeConfig({
+        model: readString(nextParams.model) || runtimeConfig.model,
+        reasoningEffort: readString(nextParams.reasoningEffort)
+          || readString(nextParams.reasoning_effort)
+          || runtimeConfig.reasoningEffort,
+        serviceTier: readString(nextParams.serviceTier)
+          || readString(nextParams.service_tier)
+          || runtimeConfig.serviceTier,
+        source: requestTarget.clientConnectionId ? "remote_client" : "bridge",
+      });
+      persistRuntimeConfig(nextRuntimeConfig);
+      broadcastRuntimeConfig();
+      if (requestId != null) {
+        sendApplicationResponse(JSON.stringify({
+          id: requestId,
+          result: runtimeSnapshotPayload(),
+        }), requestTarget);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function isReadOnlyBridgeMethod(method) {
+    if (!method) {
+      return true;
+    }
+
+    if (
+      method === "initialize"
+      || method === "initialized"
+      || method === "thread/list"
+      || method === "thread/read"
+      || method === "thread/resume"
+      || method === "model/list"
+      || method === "account/status/read"
+      || method === "getAuthStatus"
+      || method === "bridge/control/status/read"
+      || method === "bridge/runtime/read"
+      || method === "config/read"
+    ) {
+      return true;
+    }
+
+    return method.endsWith("/read")
+      || method.endsWith("/list")
+      || method.includes("/status/")
+      || method.includes("/resolve");
+  }
+
+  function enforceWriterLeaseIfNeeded(rawMessage, requestTarget = {}) {
+    const parsed = safeParseJSON(rawMessage);
+    const method = normalizeNonEmptyString(parsed?.method);
+    if (!method || isReadOnlyBridgeMethod(method)) {
+      return false;
+    }
+
+    if (!requestTarget.clientConnectionId || requestTarget.clientConnectionId === writerLeaseClientConnectionId) {
+      return false;
+    }
+
+    if (parsed?.id != null) {
+      sendApplicationResponse(JSON.stringify({
+        id: parsed.id,
+        error: {
+          code: -32000,
+          message: "Another device currently has control of this Mac.",
+          data: {
+            errorCode: "writer_required",
+            writerClientConnectionId: writerLeaseClientConnectionId || null,
+            writer: bridgeControlSnapshot().writer,
+          },
+        },
+      }), requestTarget);
+    }
+    return true;
+  }
+
+  function rememberForwardedRequestMethod(rawMessage, clientConnectionId = "") {
     const parsed = safeParseJSON(rawMessage);
     const method = typeof parsed?.method === "string" ? parsed.method.trim() : "";
     const requestId = parsed?.id;
@@ -671,6 +1124,7 @@ function startBridge({
         createdAt: Date.now(),
       });
     }
+    forwardedRequestTargetsById.set(String(requestId), normalizeNonEmptyString(clientConnectionId));
     if (relaySanitizedRequestMethods.has(method)) {
       relaySanitizedResponseMethodsById.set(String(requestId), {
         method,
@@ -750,6 +1204,7 @@ function startBridge({
     for (const [requestId, trackedRequest] of forwardedRequestMethodsById.entries()) {
       if (!trackedRequest || (now - trackedRequest.createdAt) >= forwardedRequestMethodTTLms) {
         forwardedRequestMethodsById.delete(requestId);
+        forwardedRequestTargetsById.delete(requestId);
       }
     }
     for (const [requestId, trackedRequest] of relaySanitizedResponseMethodsById.entries()) {
@@ -845,7 +1300,7 @@ function startBridge({
   // The spawned/shared Codex app-server stays warm across phone reconnects.
   // When iPhone reconnects it sends initialize again, but forwarding that to the
   // already-initialized Codex transport only produces "Already initialized".
-  function handleBridgeManagedHandshakeMessage(rawMessage) {
+  function handleBridgeManagedHandshakeMessage(rawMessage, requestTarget = {}) {
     let parsed = null;
     try {
       parsed = JSON.parse(rawMessage);
@@ -864,7 +1319,7 @@ function startBridge({
         sendApplicationResponse(JSON.stringify({
           id: parsed.id,
           error: compatibilityError,
-        }));
+        }), requestTarget);
         return true;
       }
 
@@ -878,7 +1333,7 @@ function startBridge({
         result: {
           bridgeManaged: true,
         },
-      }));
+      }), requestTarget);
       return true;
     }
 
@@ -1053,6 +1508,8 @@ function startBridge({
     const nextStatus = {
       ...status,
       codexLaunchState,
+      controlState: bridgeControlSnapshot(),
+      runtime: runtimeSnapshotPayload(),
     };
     lastPublishedBridgeStatus = nextStatus;
     onBridgeStatus?.(nextStatus);
@@ -1199,25 +1656,26 @@ function buildMacRegistrationHeaders(deviceState, pairingSession) {
     "x-mac-device-id": registration.macDeviceId,
     "x-mac-identity-public-key": registration.macIdentityPublicKey,
     "x-machine-name": registration.displayName,
+    "x-trusted-devices-json": JSON.stringify(registration.trustedDevices),
     "x-pairing-code": registration.pairingCode,
     "x-pairing-version": registration.pairingVersion ? String(registration.pairingVersion) : "",
     "x-pairing-expires-at": registration.pairingExpiresAt ? String(registration.pairingExpiresAt) : "",
   };
-  if (registration.trustedPhoneDeviceId && registration.trustedPhonePublicKey) {
-    headers["x-trusted-phone-device-id"] = registration.trustedPhoneDeviceId;
-    headers["x-trusted-phone-public-key"] = registration.trustedPhonePublicKey;
-  }
   return headers;
 }
 
 function buildMacRegistration(deviceState, pairingSession) {
-  const trustedPhoneEntry = Object.entries(deviceState?.trustedPhones || {})[0] || null;
   return {
     macDeviceId: normalizeNonEmptyString(deviceState?.macDeviceId),
     macIdentityPublicKey: normalizeNonEmptyString(deviceState?.macIdentityPublicKey),
     displayName: normalizeNonEmptyString(os.hostname()),
-    trustedPhoneDeviceId: normalizeNonEmptyString(trustedPhoneEntry?.[0]),
-    trustedPhonePublicKey: normalizeNonEmptyString(trustedPhoneEntry?.[1]),
+    trustedDevices: listTrustedDevices(deviceState).map((device) => ({
+      deviceId: device.deviceId,
+      identityPublicKey: device.identityPublicKey,
+      clientType: device.clientType,
+      displayName: device.displayName,
+      revokedAt: device.revokedAt || null,
+    })),
     pairingCode: normalizeNonEmptyString(pairingSession?.pairingCode),
     pairingVersion: Number.isInteger(pairingSession?.pairingPayload?.v) ? pairingSession.pairingPayload.v : 0,
     pairingExpiresAt: Number.isFinite(pairingSession?.pairingPayload?.expiresAt)
@@ -1321,6 +1779,15 @@ function readString(value) {
 
 function normalizeNonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
+}
+
+function readPersistedRuntimeConfig(config = {}) {
+  return {
+    model: readString(config.runtimeModel),
+    reasoningEffort: readString(config.runtimeReasoningEffort),
+    serviceTier: readString(config.runtimeServiceTier),
+    source: readString(config.runtimeSource) || "bridge",
+  };
 }
 
 // Shrinks `thread/read` and `thread/resume` snapshots by eliding bulky history payloads

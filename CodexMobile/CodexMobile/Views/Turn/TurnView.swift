@@ -434,6 +434,26 @@ struct TurnView: View {
 
     // Reuses the shared recovery-card slot for both transport reconnects and voice-specific guidance.
     private var composerRecoveryAccessory: AnyView? {
+        if let writerName = codex.currentWriterDisplayName,
+           codex.bridgeControlSnapshot != nil,
+           !codex.isWriterClient {
+            return AnyView(
+                ConnectionRecoveryCard(
+                    snapshot: ConnectionRecoverySnapshot(
+                        title: "Control",
+                        summary: "Viewing live output from \(writerName)",
+                        detail: "Take control to resume editing, voice, and runtime changes on this device.",
+                        status: .actionRequired,
+                        trailingStyle: .action("Take Control")
+                    )
+                ) {
+                    Task {
+                        await codex.takeBridgeControl()
+                    }
+                }
+            )
+        }
+
         if let voiceRecoveryPresentation {
             return AnyView(
                 ConnectionRecoveryCard(snapshot: voiceRecoveryPresentation.snapshot) {
@@ -1141,6 +1161,14 @@ struct TurnView: View {
     }
 
     private var selectedModelTitle: String {
+        if let bridgeModel = codex.bridgeRuntimeSnapshot?.model,
+           !bridgeModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let selectedModel = codex.selectedModelOption() {
+                return TurnComposerMetaMapper.modelTitle(for: selectedModel)
+            }
+            return bridgeModel
+        }
+
         guard let selectedModel = codex.selectedModelOption() else {
             return "Select model"
         }

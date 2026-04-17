@@ -325,11 +325,58 @@ struct ContentView: View {
         horizontalSizeClass == .compact || isSearchActive
     }
 
+    private var usesPinnedSidebarLayout: Bool {
+        horizontalSizeClass == .regular && !isSearchActive
+    }
+
+    private var supportsSidebarToggle: Bool {
+        !usesPinnedSidebarLayout
+    }
+
     private func effectiveSidebarWidth(for availableWidth: CGFloat) -> CGFloat {
         shouldUseFullWidthSidebar ? availableWidth : min(sidebarWidth, availableWidth)
     }
 
     private var mainAppBody: some View {
+        Group {
+            if usesPinnedSidebarLayout {
+                pinnedSidebarAppBody
+            } else {
+                drawerSidebarAppBody
+            }
+        }
+    }
+
+    private var pinnedSidebarAppBody: some View {
+        GeometryReader { proxy in
+            let pinnedSidebarWidth = min(max(320, proxy.size.width * 0.3), 420)
+
+            HStack(spacing: 0) {
+                SidebarView(
+                    selectedThread: $selectedThread,
+                    showSettings: $showSettings,
+                    isSearchActive: $isSearchActive,
+                    showsInlineCloseButton: false,
+                    isVisible: true,
+                    onClose: {},
+                    onOpenThread: { thread in
+                        openThreadFromSidebar(thread)
+                    }
+                )
+                .frame(width: pinnedSidebarWidth)
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(width: 1)
+
+                mainNavigationLayer
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
+        }
+    }
+
+    private var drawerSidebarAppBody: some View {
         GeometryReader { proxy in
             let currentSidebarWidth = effectiveSidebarWidth(for: proxy.size.width)
             let currentSidebarRevealWidth = sidebarRevealWidth(for: currentSidebarWidth)
@@ -407,14 +454,16 @@ struct ContentView: View {
                 })
                 .environment(\.wakeMacDisplayAction, wakeMacDisplayRecoveryAction)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        hamburgerButton
+                    if supportsSidebarToggle {
+                        ToolbarItem(placement: .topBarLeading) {
+                            hamburgerButton
+                        }
                     }
                 }
         } else {
             HomeEmptyStateView(
                 connectionPhase: homeConnectionPhase,
-                statusMessage: codex.lastErrorMessage,
+                statusMessage: homeStatusMessage,
                 securityLabel: codex.secureConnectionState.statusLabel,
                 trustedPairPresentation: codex.trustedPairPresentation,
                 offlinePrimaryButtonTitle: codex.hasReconnectCandidate ? "Reconnect" : "Scan QR Code",
@@ -445,13 +494,27 @@ struct ContentView: View {
                     }
                 }
             } footer: {
-                if codex.hasReconnectCandidate && !codex.isConnected {
+                if codex.bridgeControlSnapshot != nil && !codex.isWriterClient {
+                    Button("Take Control") {
+                        Task {
+                            await codex.takeBridgeControl()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if let writer = codex.currentWriterDisplayName {
+                        Text("Viewing live output from \(writer).")
+                            .font(AppFont.footnote())
+                            .foregroundStyle(.secondary)
+                    }
+                } else if codex.hasReconnectCandidate && !codex.isConnected {
                     reconnectFooterAction
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    hamburgerButton
+                if supportsSidebarToggle {
+                    ToolbarItem(placement: .topBarLeading) {
+                        hamburgerButton
+                    }
                 }
             }
         }
@@ -470,6 +533,20 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Menu")
+        .keyboardShortcut("b", modifiers: [.command, .option])
+    }
+
+    private var homeStatusMessage: String? {
+        guard let lastErrorMessage = codex.lastErrorMessage else {
+            return nil
+        }
+
+        if codex.bridgeControlSnapshot != nil,
+           lastErrorMessage.localizedCaseInsensitiveContains("control of this Mac") {
+            return nil
+        }
+
+        return lastErrorMessage
     }
 
     private var manualPairingErrorAlertIsPresented: Binding<Bool> {
@@ -693,12 +770,18 @@ struct ContentView: View {
     // MARK: - Sidebar Actions
 
     private func toggleSidebar() {
+        guard supportsSidebarToggle else {
+            return
+        }
         HapticFeedback.shared.triggerImpactFeedback(style: .light)
         let shouldOpenSidebar = !isSidebarOpen
         setSidebar(open: shouldOpenSidebar)
     }
 
     private func closeSidebar() {
+        guard supportsSidebarToggle else {
+            return
+        }
         HapticFeedback.shared.triggerImpactFeedback(style: .light)
         setSidebar(open: false)
     }

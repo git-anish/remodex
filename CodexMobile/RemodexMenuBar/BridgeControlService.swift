@@ -172,6 +172,54 @@ final class BridgeControlService {
         )
     }
 
+    func updateRuntimeConfig(
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?
+    ) async throws {
+        let invocation = try await resolveCLIInvocation()
+        var arguments = ["runtime", "write", "--json"]
+
+        if let model = normalizeNonEmptyString(model) {
+            arguments.append(contentsOf: ["--model", model])
+        } else {
+            arguments.append("--clear-model")
+        }
+
+        if let reasoningEffort = normalizeNonEmptyString(reasoningEffort) {
+            arguments.append(contentsOf: ["--reasoning-effort", reasoningEffort])
+        } else {
+            arguments.append("--clear-reasoning-effort")
+        }
+
+        if let serviceTier = normalizeNonEmptyString(serviceTier) {
+            arguments.append(contentsOf: ["--service-tier", serviceTier])
+        } else {
+            arguments.append("--clear-service-tier")
+        }
+
+        _ = try await runner.run(command: invocation.command(arguments))
+    }
+
+    func revokeTrustedDevice(deviceId: String) async throws {
+        let normalizedDeviceID = normalizeNonEmptyString(deviceId)
+        guard let normalizedDeviceID else {
+            return
+        }
+
+        let invocation = try await resolveCLIInvocation()
+        _ = try await runner.run(
+            command: invocation.command(["trusted-devices", "revoke", normalizedDeviceID, "--json"])
+        )
+    }
+
+    func revokeAllTrustedDevices() async throws {
+        let invocation = try await resolveCLIInvocation()
+        _ = try await runner.run(
+            command: invocation.command(["trusted-devices", "revoke-all", "--json"])
+        )
+    }
+
     func updateBridgePackage() async throws {
         _ = try await runner.run(command: "npm install -g remodex@latest")
     }
@@ -306,6 +354,34 @@ final class BridgeControlService {
         }
 
         return try? decoder.decode(T.self, from: data)
+    }
+
+    private func readJSONObject(at url: URL) throws -> [String: Any] {
+        let data = try Data(contentsOf: url)
+        let object = try JSONSerialization.jsonObject(with: data)
+        guard let dictionary = object as? [String: Any] else {
+            throw BridgeControlError.invalidSnapshot("Malformed JSON at \(url.path).")
+        }
+        return dictionary
+    }
+
+    private func writeJSONObject(_ object: [String: Any], to url: URL) throws {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        try fileManager.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+            attributes: nil
+        )
+        try data.write(to: url, options: .atomic)
+    }
+
+    private func normalizeNonEmptyString(_ value: String?) -> String? {
+        guard let value else {
+            return nil
+        }
+
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.isEmpty ? nil : normalized
     }
 
     // Prefers the Node runtime sitting next to the resolved CLI binary so mixed installs stay compatible.

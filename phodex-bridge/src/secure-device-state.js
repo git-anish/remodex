@@ -1,7 +1,7 @@
 // FILE: secure-device-state.js
-// Purpose: Persists canonical bridge identity, trusted-phone state, and last seen iPhone app version for local QR pairing.
+// Purpose: Persists canonical bridge identity, trusted-device state, and last seen iPhone app version for local QR pairing.
 // Layer: CLI helper
-// Exports: loadOrCreateBridgeDeviceState, readBridgeDeviceState, resetBridgeDeviceState, rememberTrustedPhone, rememberLastSeenPhoneAppVersion, getTrustedPhonePublicKey, resolveBridgeRelaySession
+// Exports: loadOrCreateBridgeDeviceState, readBridgeDeviceState, resetBridgeDeviceState, rememberTrustedDevice, rememberLastSeenPhoneAppVersion, getTrustedDevicePublicKey, resolveBridgeRelaySession
 // Depends on: fs, os, path, crypto, child_process
 
 const fs = require("fs");
@@ -63,12 +63,19 @@ function readBridgeDeviceState() {
 
 // Removes the saved bridge identity/trust state so the next `remodex up` requires a fresh QR pairing.
 function resetBridgeDeviceState() {
-  const removedCanonicalFile = deleteCanonicalFileState();
-  const removedKeychainMirror = deleteKeychainStateString();
+  const previousState = readBridgeDeviceState();
+  if (previousState) {
+    const clearedState = normalizeBridgeDeviceState({
+      ...previousState,
+      trustedDevices: {},
+      trustedPhones: {},
+    });
+    writeBridgeDeviceState(clearedState);
+  }
   return {
-    hadState: removedCanonicalFile || removedKeychainMirror,
-    removedCanonicalFile,
-    removedKeychainMirror,
+    hadState: Boolean(previousState),
+    removedCanonicalFile: Boolean(previousState),
+    removedKeychainMirror: Boolean(previousState),
   };
 }
 
@@ -81,20 +88,106 @@ function resolveBridgeRelaySession(state, { persist = true } = {}) {
   };
 }
 
-// Persists the trusted iPhone identity so reconnects can be authenticated during the current pairing flow.
-function rememberTrustedPhone(state, phoneDeviceId, phoneIdentityPublicKey, { persist = true } = {}) {
-  const normalizedDeviceId = normalizeNonEmptyString(phoneDeviceId);
-  const normalizedPublicKey = normalizeNonEmptyString(phoneIdentityPublicKey);
+// Persists or refreshes a trusted client device so reconnects can be authenticated without evicting older devices.
+function rememberTrustedDevice(
+  state,
+  {
+    deviceId,
+    identityPublicKey,
+    clientType,
+    displayName,
+  } = {},
+  { persist = true } = {}
+) {
+  const normalizedDeviceId = normalizeNonEmptyString(deviceId);
+  const normalizedPublicKey = normalizeNonEmptyString(identityPublicKey);
   if (!normalizedDeviceId || !normalizedPublicKey) {
     return state;
   }
 
-  // Remodex supports one trusted iPhone per Mac, so a new trust record replaces old ones.
+  const previousRecord = state?.trustedDevices?.[normalizedDeviceId] || null;
+  const nowISO = new Date().toISOString();
+  const normalizedClientType = normalizeClientType(clientType, previousRecord?.clientType);
+  const normalizedDisplayName = normalizeNonEmptyString(displayName) || previousRecord?.displayName || "";
   const nextState = normalizeBridgeDeviceState({
     ...state,
-    trustedPhones: {
-      [normalizedDeviceId]: normalizedPublicKey,
+    trustedDevices: {
+      ...(state?.trustedDevices || {}),
+      [normalizedDeviceId]: {
+        deviceId: normalizedDeviceId,
+        identityPublicKey: normalizedPublicKey,
+        clientType: normalizedClientType,
+        displayName: normalizedDisplayName || null,
+        firstPairedAt: previousRecord?.firstPairedAt || nowISO,
+        lastPairedAt: nowISO,
+        lastSeenAt: nowISO,
+        revokedAt: null,
+      },
     },
+  });
+  if (persist) {
+    writeBridgeDeviceState(nextState);
+  }
+  return nextState;
+}
+
+function updateTrustedDeviceLastSeen(state, deviceId, { persist = true } = {}) {
+  const existing = getTrustedDevice(state, deviceId);
+  if (!existing) {
+    return state;
+  }
+
+  const nextState = normalizeBridgeDeviceState({
+    ...state,
+    trustedDevices: {
+      ...(state?.trustedDevices || {}),
+      [existing.deviceId]: {
+        ...existing,
+        lastSeenAt: new Date().toISOString(),
+      },
+    },
+  });
+  if (persist) {
+    writeBridgeDeviceState(nextState);
+  }
+  return nextState;
+}
+
+function revokeTrustedDevice(state, deviceId, { persist = true } = {}) {
+  const existing = getTrustedDevice(state, deviceId);
+  if (!existing) {
+    return state;
+  }
+
+  const nextState = normalizeBridgeDeviceState({
+    ...state,
+    trustedDevices: {
+      ...(state?.trustedDevices || {}),
+      [existing.deviceId]: {
+        ...existing,
+        revokedAt: new Date().toISOString(),
+      },
+    },
+  });
+  if (persist) {
+    writeBridgeDeviceState(nextState);
+  }
+  return nextState;
+}
+
+function revokeAllTrustedDevices(state, { persist = true } = {}) {
+  const nextTrustedDevices = {};
+  const revokedAt = new Date().toISOString();
+  for (const device of listTrustedDevices(state, { includeRevoked: true })) {
+    nextTrustedDevices[device.deviceId] = {
+      ...device,
+      revokedAt,
+    };
+  }
+
+  const nextState = normalizeBridgeDeviceState({
+    ...state,
+    trustedDevices: nextTrustedDevices,
   });
   if (persist) {
     writeBridgeDeviceState(nextState);
@@ -118,16 +211,29 @@ function rememberLastSeenPhoneAppVersion(state, phoneAppVersion, { persist = tru
   return nextState;
 }
 
-function getTrustedPhonePublicKey(state, phoneDeviceId) {
-  const normalizedDeviceId = normalizeNonEmptyString(phoneDeviceId);
+function getTrustedDevice(state, deviceId) {
+  const normalizedDeviceId = normalizeNonEmptyString(deviceId);
   if (!normalizedDeviceId) {
     return null;
   }
-  return state.trustedPhones?.[normalizedDeviceId] || null;
+
+  const trustedDevice = state?.trustedDevices?.[normalizedDeviceId] || null;
+  if (!trustedDevice || trustedDevice.revokedAt) {
+    return null;
+  }
+  return trustedDevice;
 }
 
-function hasTrustedPhones(state) {
-  return Object.keys(state?.trustedPhones || {}).length > 0;
+function getTrustedDevicePublicKey(state, deviceId) {
+  return getTrustedDevice(state, deviceId)?.identityPublicKey || null;
+}
+
+function listTrustedDevices(state, { includeRevoked = false } = {}) {
+  const trustedDevices = Object.values(state?.trustedDevices || {});
+  if (includeRevoked) {
+    return trustedDevices;
+  }
+  return trustedDevices.filter((device) => !device.revokedAt);
 }
 
 function createBridgeDeviceState() {
@@ -136,11 +242,11 @@ function createBridgeDeviceState() {
   const publicJwk = publicKey.export({ format: "jwk" });
 
   return {
-    version: 1,
+    version: 2,
     macDeviceId: randomUUID(),
     macIdentityPublicKey: base64UrlToBase64(publicJwk.x),
     macIdentityPrivateKey: base64UrlToBase64(privateJwk.d),
-    trustedPhones: {},
+    trustedDevices: {},
     lastSeenPhoneAppVersion: null,
   };
 }
@@ -355,25 +461,77 @@ function normalizeBridgeDeviceState(rawState) {
     throw new Error("Bridge device state is incomplete");
   }
 
-  const trustedPhones = {};
-  if (rawState?.trustedPhones && typeof rawState.trustedPhones === "object") {
-    for (const [deviceId, publicKey] of Object.entries(rawState.trustedPhones)) {
-      const normalizedDeviceId = normalizeNonEmptyString(deviceId);
-      const normalizedPublicKey = normalizeNonEmptyString(publicKey);
-      if (!normalizedDeviceId || !normalizedPublicKey) {
-        continue;
-      }
-      trustedPhones[normalizedDeviceId] = normalizedPublicKey;
-    }
-  }
+  const trustedDevices = {};
+  normalizeLegacyTrustedDevices(rawState).forEach((deviceRecord) => {
+    trustedDevices[deviceRecord.deviceId] = deviceRecord;
+  });
 
   return {
-    version: 1,
+    version: 2,
     macDeviceId,
     macIdentityPublicKey,
     macIdentityPrivateKey,
-    trustedPhones,
+    trustedDevices,
     lastSeenPhoneAppVersion,
+  };
+}
+
+function normalizeLegacyTrustedDevices(rawState) {
+  const trustedDevices = [];
+  if (rawState?.trustedDevices && typeof rawState.trustedDevices === "object") {
+    for (const [deviceId, rawRecord] of Object.entries(rawState.trustedDevices)) {
+      const normalizedRecord = normalizeTrustedDeviceRecord(deviceId, rawRecord);
+      if (normalizedRecord) {
+        trustedDevices.push(normalizedRecord);
+      }
+    }
+  }
+
+  if (trustedDevices.length > 0) {
+    return trustedDevices;
+  }
+
+  if (rawState?.trustedPhones && typeof rawState.trustedPhones === "object") {
+    for (const [deviceId, publicKey] of Object.entries(rawState.trustedPhones)) {
+      const normalizedRecord = normalizeTrustedDeviceRecord(deviceId, {
+        identityPublicKey: publicKey,
+        clientType: "iphone",
+      });
+      if (normalizedRecord) {
+        trustedDevices.push(normalizedRecord);
+      }
+    }
+  }
+
+  return trustedDevices;
+}
+
+function normalizeTrustedDeviceRecord(deviceId, rawRecord) {
+  const normalizedDeviceId = normalizeNonEmptyString(deviceId || rawRecord?.deviceId);
+  const normalizedPublicKey = normalizeNonEmptyString(
+    rawRecord?.identityPublicKey || rawRecord?.publicKey
+  );
+  if (!normalizedDeviceId || !normalizedPublicKey) {
+    return null;
+  }
+
+  const normalizedClientType = normalizeClientType(rawRecord?.clientType);
+  const normalizedDisplayName = normalizeNonEmptyString(rawRecord?.displayName) || null;
+  const firstPairedAt = normalizeTimestampString(rawRecord?.firstPairedAt);
+  const lastPairedAt = normalizeTimestampString(rawRecord?.lastPairedAt) || firstPairedAt;
+  const lastSeenAt = normalizeTimestampString(rawRecord?.lastSeenAt) || lastPairedAt || firstPairedAt;
+  const revokedAt = normalizeTimestampString(rawRecord?.revokedAt) || null;
+  const fallbackTimestamp = new Date(0).toISOString();
+
+  return {
+    deviceId: normalizedDeviceId,
+    identityPublicKey: normalizedPublicKey,
+    clientType: normalizedClientType,
+    displayName: normalizedDisplayName,
+    firstPairedAt: firstPairedAt || fallbackTimestamp,
+    lastPairedAt: lastPairedAt || firstPairedAt || fallbackTimestamp,
+    lastSeenAt: lastSeenAt || lastPairedAt || firstPairedAt || fallbackTimestamp,
+    revokedAt,
   };
 }
 
@@ -405,6 +563,27 @@ function warnOnce(message) {
   console.warn(message);
 }
 
+function normalizeClientType(value, fallback = "iphone") {
+  const normalized = normalizeNonEmptyString(value).toLowerCase();
+  if (normalized === "iphone" || normalized === "ipad" || normalized === "mac") {
+    return normalized;
+  }
+  return fallback;
+}
+
+function normalizeTimestampString(value) {
+  const normalized = normalizeNonEmptyString(value);
+  if (!normalized) {
+    return "";
+  }
+
+  const timestamp = Date.parse(normalized);
+  if (!Number.isFinite(timestamp)) {
+    return "";
+  }
+  return new Date(timestamp).toISOString();
+}
+
 function base64UrlToBase64(value) {
   if (typeof value !== "string" || value.length === 0) {
     return "";
@@ -414,12 +593,36 @@ function base64UrlToBase64(value) {
   return padded.replace(/-/g, "+").replace(/_/g, "/");
 }
 
+// Legacy wrappers kept so older internal callers and tests can be migrated incrementally.
+function rememberTrustedPhone(state, phoneDeviceId, phoneIdentityPublicKey, { persist = true } = {}) {
+  return rememberTrustedDevice(
+    state,
+    {
+      deviceId: phoneDeviceId,
+      identityPublicKey: phoneIdentityPublicKey,
+      clientType: "iphone",
+    },
+    { persist }
+  );
+}
+
+function getTrustedPhonePublicKey(state, phoneDeviceId) {
+  return getTrustedDevicePublicKey(state, phoneDeviceId);
+}
+
 module.exports = {
+  getTrustedDevice,
+  getTrustedDevicePublicKey,
   getTrustedPhonePublicKey,
+  listTrustedDevices,
   loadOrCreateBridgeDeviceState,
   readBridgeDeviceState,
   rememberLastSeenPhoneAppVersion,
+  rememberTrustedDevice,
   rememberTrustedPhone,
+  revokeAllTrustedDevices,
+  revokeTrustedDevice,
   resetBridgeDeviceState,
   resolveBridgeRelaySession,
+  updateTrustedDeviceLastSeen,
 };

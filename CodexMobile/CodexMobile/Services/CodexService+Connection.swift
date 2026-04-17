@@ -102,6 +102,8 @@ extension CodexService {
             if secureSession != nil {
                 secureConnectionState = .encrypted
             }
+            await refreshBridgeControlSnapshot()
+            await refreshBridgeRuntimeSnapshot()
 
             startSyncLoop()
             // Push registration is best-effort and talks to the bridge, so it must not
@@ -158,6 +160,8 @@ extension CodexService {
         hasPresentedThreadForkBridgeUpdatePrompt = false
         hasPresentedMinimumBridgePackageUpdatePrompt = false
         lastPresentedAvailableBridgePackageVersion = nil
+        bridgeControlSnapshot = nil
+        bridgeRuntimeSnapshot = nil
         clearAllRunningState()
         readyThreadIDs.removeAll()
         failedThreadIDs.removeAll()

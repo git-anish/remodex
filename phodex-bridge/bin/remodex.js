@@ -20,6 +20,13 @@ const {
   watchThreadRollout,
 } = require("../src");
 const { version } = require("../package.json");
+const { readDaemonConfig, writeDaemonConfig } = require("../src/daemon-state");
+const {
+  listTrustedDevices,
+  readBridgeDeviceState,
+  revokeAllTrustedDevices,
+  revokeTrustedDevice,
+} = require("../src/secure-device-state");
 
 const defaultDeps = {
   getMacOSBridgeServiceStatus,
@@ -34,6 +41,12 @@ const defaultDeps = {
   resetBridgePairing,
   openLastActiveThread,
   watchThreadRollout,
+  readDaemonConfig,
+  writeDaemonConfig,
+  listTrustedDevices,
+  readBridgeDeviceState,
+  revokeAllTrustedDevices,
+  revokeTrustedDevice,
 };
 
 if (require.main === module) {
@@ -49,7 +62,14 @@ async function main({
   exitImpl = process.exit,
   deps = defaultDeps,
 } = {}) {
-  const { command, jsonOutput, watchThreadId } = parseCliArgs(argv.slice(2));
+  const {
+    command,
+    subcommand,
+    argument,
+    jsonOutput,
+    watchThreadId,
+    runtimeFlags,
+  } = parseCliArgs(argv.slice(2));
 
   if (isVersionCommand(command)) {
     emitVersion({ jsonOutput, consoleImpl });
@@ -165,6 +185,100 @@ async function main({
     return;
   }
 
+  if (command === "runtime") {
+    assertMacOSCommand(command, {
+      platform,
+      consoleImpl,
+      exitImpl,
+    });
+    const runtimeSnapshot = readRuntimeSnapshotFromConfig(deps.readDaemonConfig() || deps.readBridgeConfig());
+
+    if (subcommand === "read" || !subcommand) {
+      emitResult({
+        payload: runtimeSnapshot,
+        message: `[remodex] Runtime model: ${runtimeSnapshot.model || "automatic"}; reasoning: ${runtimeSnapshot.reasoningEffort || "automatic"}.`,
+        jsonOutput,
+        consoleImpl,
+      });
+      return;
+    }
+
+    if (subcommand === "write") {
+      const nextConfig = {
+        ...(deps.readDaemonConfig() || deps.readBridgeConfig()),
+      };
+      applyRuntimeFlagUpdates(nextConfig, runtimeFlags);
+      nextConfig.runtimeSource = "menu_bar";
+      deps.writeDaemonConfig(nextConfig);
+
+      const nextSnapshot = readRuntimeSnapshotFromConfig(nextConfig);
+      emitResult({
+        payload: nextSnapshot,
+        message: `[remodex] Updated runtime model to ${nextSnapshot.model || "automatic"} with ${nextSnapshot.reasoningEffort || "automatic"} reasoning.`,
+        jsonOutput,
+        consoleImpl,
+      });
+      return;
+    }
+  }
+
+  if (command === "trusted-devices") {
+    assertMacOSCommand(command, {
+      platform,
+      consoleImpl,
+      exitImpl,
+    });
+    const deviceState = deps.readBridgeDeviceState();
+
+    if (subcommand === "list" || !subcommand) {
+      emitResult({
+        payload: {
+          trustedDevices: deps.listTrustedDevices(deviceState),
+          currentVersion: version,
+        },
+        message: `[remodex] Trusted devices: ${deps.listTrustedDevices(deviceState).length}`,
+        jsonOutput,
+        consoleImpl,
+      });
+      return;
+    }
+
+    if (subcommand === "revoke") {
+      if (!argument) {
+        consoleImpl.error("[remodex] trusted-devices revoke requires a device id.");
+        exitImpl(1);
+      }
+
+      const nextState = deps.revokeTrustedDevice(deviceState, argument);
+      emitResult({
+        payload: {
+          trustedDevices: deps.listTrustedDevices(nextState),
+          currentVersion: version,
+          revokedDeviceId: argument,
+        },
+        message: `[remodex] Revoked trusted device ${argument}.`,
+        jsonOutput,
+        consoleImpl,
+      });
+      return;
+    }
+
+    if (subcommand === "revoke-all") {
+      const nextState = deps.revokeAllTrustedDevices(deviceState);
+      emitResult({
+        payload: {
+          trustedDevices: deps.listTrustedDevices(nextState),
+          currentVersion: version,
+          revokedAll: true,
+        },
+        message: "[remodex] Revoked all trusted devices.",
+        jsonOutput,
+        consoleImpl,
+      });
+      return;
+    }
+  }
+
   if (command === "reset-pairing") {
     try {
       if (platform === "darwin") {
@@ -233,6 +347,7 @@ async function main({
   consoleImpl.error(`Unknown command: ${command}`);
   consoleImpl.error(
     "Usage: remodex up | remodex run | remodex start | remodex restart | remodex stop | remodex status | "
+    + "remodex runtime [read|write] | remodex trusted-devices [list|revoke <deviceId>|revoke-all] | "
     + "remodex reset-pairing | remodex resume | remodex watch [threadId] | remodex --version | "
     + "append --json to start/restart/stop/status/reset-pairing/resume for machine-readable output"
   );
@@ -242,10 +357,52 @@ async function main({
 function parseCliArgs(rawArgs) {
   const positionals = [];
   let jsonOutput = false;
+  const runtimeFlags = {
+    model: undefined,
+    reasoningEffort: undefined,
+    serviceTier: undefined,
+    clearModel: false,
+    clearReasoningEffort: false,
+    clearServiceTier: false,
+  };
 
-  for (const arg of rawArgs) {
+  for (let index = 0; index < rawArgs.length; index += 1) {
+    const arg = rawArgs[index];
     if (arg === "--json") {
       jsonOutput = true;
+      continue;
+    }
+
+    if (arg === "--model") {
+      runtimeFlags.model = rawArgs[index + 1] || "";
+      index += 1;
+      continue;
+    }
+
+    if (arg === "--reasoning-effort") {
+      runtimeFlags.reasoningEffort = rawArgs[index + 1] || "";
+      index += 1;
+      continue;
+    }
+
+    if (arg === "--service-tier") {
+      runtimeFlags.serviceTier = rawArgs[index + 1] || "";
+      index += 1;
+      continue;
+    }
+
+    if (arg === "--clear-model") {
+      runtimeFlags.clearModel = true;
+      continue;
+    }
+
+    if (arg === "--clear-reasoning-effort") {
+      runtimeFlags.clearReasoningEffort = true;
+      continue;
+    }
+
+    if (arg === "--clear-service-tier") {
+      runtimeFlags.clearServiceTier = true;
       continue;
     }
 
@@ -254,9 +411,42 @@ function parseCliArgs(rawArgs) {
 
   return {
     command: positionals[0] || "up",
+    subcommand: positionals[1] || "",
+    argument: positionals[2] || "",
     jsonOutput,
     watchThreadId: positionals[1] || "",
+    runtimeFlags,
   };
+}
+
+function readRuntimeSnapshotFromConfig(config = {}) {
+  return {
+    currentVersion: version,
+    model: normalizeNonEmptyString(config.runtimeModel) || null,
+    reasoningEffort: normalizeNonEmptyString(config.runtimeReasoningEffort) || null,
+    serviceTier: normalizeNonEmptyString(config.runtimeServiceTier) || null,
+    source: normalizeNonEmptyString(config.runtimeSource) || "bridge",
+  };
+}
+
+function applyRuntimeFlagUpdates(config, runtimeFlags) {
+  if (runtimeFlags.clearModel) {
+    config.runtimeModel = null;
+  } else if (runtimeFlags.model !== undefined) {
+    config.runtimeModel = normalizeNonEmptyString(runtimeFlags.model) || null;
+  }
+
+  if (runtimeFlags.clearReasoningEffort) {
+    config.runtimeReasoningEffort = null;
+  } else if (runtimeFlags.reasoningEffort !== undefined) {
+    config.runtimeReasoningEffort = normalizeNonEmptyString(runtimeFlags.reasoningEffort) || null;
+  }
+
+  if (runtimeFlags.clearServiceTier) {
+    config.runtimeServiceTier = null;
+  } else if (runtimeFlags.serviceTier !== undefined) {
+    config.runtimeServiceTier = normalizeNonEmptyString(runtimeFlags.serviceTier) || null;
+  }
 }
 
 function emitVersion({
@@ -306,6 +496,10 @@ function assertMacOSCommand(name, {
 
 function isVersionCommand(value) {
   return value === "-v" || value === "--v" || value === "-V" || value === "--version" || value === "version";
+}
+
+function normalizeNonEmptyString(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 
 module.exports = {

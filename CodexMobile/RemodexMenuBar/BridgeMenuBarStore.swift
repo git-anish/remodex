@@ -126,6 +126,31 @@ final class BridgeMenuBarStore: ObservableObject {
         }
     }
 
+    func updateRuntimeConfig(model: String?, reasoningEffort: String?, serviceTier: String?) {
+        runAction(successMessage: "Runtime host aggiornato.") {
+            try await self.service.updateRuntimeConfig(
+                model: model,
+                reasoningEffort: reasoningEffort,
+                serviceTier: serviceTier
+            )
+            try await self.refreshAfterAction()
+        }
+    }
+
+    func revokeTrustedDevice(_ deviceId: String) {
+        runAction(successMessage: "Dispositivo revocato.") {
+            try await self.service.revokeTrustedDevice(deviceId: deviceId)
+            try await self.refreshAfterAction()
+        }
+    }
+
+    func revokeAllTrustedDevices() {
+        runAction(successMessage: "Tutti i dispositivi revocati.") {
+            try await self.service.revokeAllTrustedDevices()
+            try await self.refreshAfterAction()
+        }
+    }
+
     func retryCLISetup() {
         Task {
             await self.refresh(showSpinner: true)

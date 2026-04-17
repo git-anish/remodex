@@ -7,6 +7,7 @@
 import CryptoKit
 import Foundation
 import Security
+import UIKit
 
 extension CodexService {
     // Completes the secure handshake before any JSON-RPC traffic is sent over the relay.
@@ -49,11 +50,14 @@ extension CodexService {
         let clientHello = SecureClientHello(
             protocolVersion: relayProtocolVersion,
             sessionId: sessionId,
+            clientConnectionId: currentClientConnectionId,
             handshakeMode: handshakeMode,
             phoneDeviceId: phoneIdentityState.phoneDeviceId,
             phoneIdentityPublicKey: phoneIdentityState.phoneIdentityPublicKey,
             phoneEphemeralPublicKey: phoneEphemeralPrivateKey.publicKey.rawRepresentation.base64EncodedString(),
-            clientNonce: clientNonce.base64EncodedString()
+            clientNonce: clientNonce.base64EncodedString(),
+            clientType: resolvedLocalClientType(),
+            clientDisplayName: resolvedLocalClientDisplayName()
         )
         pendingHandshake = CodexPendingHandshake(
             mode: handshakeMode,
@@ -71,6 +75,7 @@ extension CodexService {
 
         debugSecureLog("awaiting serverHello session=\(shortSecureId(sessionId))")
         let serverHello = try await waitForMatchingServerHello(
+            expectedClientConnectionId: currentClientConnectionId,
             expectedSessionId: sessionId,
             expectedMacDeviceId: macDeviceId,
             expectedMacIdentityPublicKey: expectedMacIdentityPublicKey,
@@ -153,6 +158,7 @@ extension CodexService {
         )
         let phoneSignatureData = try phonePrivateKey.signature(for: codexClientAuthTranscript(from: transcriptBytes))
         let clientAuth = SecureClientAuth(
+            clientConnectionId: currentClientConnectionId,
             sessionId: sessionId,
             phoneDeviceId: phoneIdentityState.phoneDeviceId,
             keyEpoch: serverHello.keyEpoch,
@@ -167,6 +173,7 @@ extension CodexService {
         )
 
         _ = try await waitForMatchingSecureReady(
+            expectedClientConnectionId: currentClientConnectionId,
             expectedSessionId: sessionId,
             expectedKeyEpoch: serverHello.keyEpoch,
             expectedMacDeviceId: macDeviceId
@@ -222,6 +229,7 @@ extension CodexService {
 
         try await sendWireControlMessage(
             SecureResumeState(
+                clientConnectionId: currentClientConnectionId,
                 sessionId: sessionId,
                 keyEpoch: serverHello.keyEpoch,
                 lastAppliedBridgeOutboundSeq: lastAppliedBridgeOutboundSeq
@@ -273,6 +281,7 @@ extension CodexService {
             keyEpoch: secureSession.keyEpoch,
             sender: "iphone",
             counter: secureSession.nextOutboundCounter,
+            clientConnectionId: currentClientConnectionId,
             ciphertext: sealedBox.ciphertext.base64EncodedString(),
             tag: sealedBox.tag.base64EncodedString()
         )
@@ -552,6 +561,11 @@ private extension CodexService {
         debugSecureLog("received-control kind=\(kind)")
         if kind == "secureError",
            let secureError = try? decodeSecureControl(SecureErrorMessage.self, from: rawText) {
+            if let clientConnectionId = secureError.clientConnectionId,
+               !clientConnectionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               clientConnectionId != currentClientConnectionId {
+                return
+            }
             lastErrorMessage = secureError.message
             debugSecureLog(
                 "received-secureError code=\(secureError.code) message=\(secureError.message)"
@@ -622,6 +636,7 @@ private extension CodexService {
               envelope.sessionId == secureSession.sessionId,
               envelope.keyEpoch == secureSession.keyEpoch,
               envelope.sender == "mac",
+              (envelope.clientConnectionId == nil || envelope.clientConnectionId == currentClientConnectionId),
               envelope.counter > secureSession.lastInboundCounter else {
             lastErrorMessage = "The secure Remodex payload could not be verified."
             secureConnectionState = .rePairRequired
@@ -678,6 +693,29 @@ private extension CodexService {
         SecureStore.writeString(deviceId, for: CodexSecureKeys.lastTrustedMacDeviceId)
         lastTrustedMacDeviceId = deviceId
         secureMacFingerprint = codexSecureFingerprint(for: publicKey)
+    }
+
+    func resolvedLocalClientType() -> CodexRemoteClientType {
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            return .mac
+        }
+        switch UIDevice.current.userInterfaceIdiom {
+        case .pad:
+            return .ipad
+        default:
+            return .iphone
+        }
+    }
+
+    func resolvedLocalClientDisplayName() -> String {
+        switch resolvedLocalClientType() {
+        case .mac:
+            return UIDevice.current.name.isEmpty ? "This Mac" : UIDevice.current.name
+        case .ipad:
+            return UIDevice.current.name.isEmpty ? "This iPad" : UIDevice.current.name
+        case .iphone:
+            return UIDevice.current.name.isEmpty ? "This iPhone" : UIDevice.current.name
+        }
     }
     // Resolves the live relay session for the preferred trusted Mac before we reconnect the socket.
     func resolveTrustedMacSessionImpl() async throws -> CodexTrustedSessionResolveResponse {
@@ -895,6 +933,7 @@ private extension CodexService {
     /// across a phone disconnect/reconnect) are silently discarded until the correct one
     /// arrives or the per-message 12-second timeout fires.
     func waitForMatchingServerHello(
+        expectedClientConnectionId: String,
         expectedSessionId: String,
         expectedMacDeviceId: String,
         expectedMacIdentityPublicKey: String,
@@ -907,6 +946,11 @@ private extension CodexService {
         while true {
             let raw = try await waitForSecureControlMessage(kind: "serverHello")
             let hello = try decodeSecureControl(SecureServerHello.self, from: raw)
+            if let clientConnectionId = hello.clientConnectionId,
+               clientConnectionId != expectedClientConnectionId {
+                debugSecureLog("discarding stale serverHello (clientConnectionId mismatch)")
+                continue
+            }
             if let echoedNonce = hello.clientNonce, echoedNonce != expectedClientNonce {
                 debugSecureLog("discarding stale serverHello (clientNonce mismatch)")
                 continue
@@ -975,6 +1019,7 @@ private extension CodexService {
     /// Stale secureReady messages from previous sessions are discarded until the
     /// correct one arrives or the per-message 12-second timeout fires.
     func waitForMatchingSecureReady(
+        expectedClientConnectionId: String,
         expectedSessionId: String,
         expectedKeyEpoch: Int,
         expectedMacDeviceId: String
@@ -982,7 +1027,8 @@ private extension CodexService {
         while true {
             let raw = try await waitForSecureControlMessage(kind: "secureReady")
             let ready = try decodeSecureControl(SecureReadyMessage.self, from: raw)
-            if ready.sessionId == expectedSessionId,
+            if (ready.clientConnectionId == nil || ready.clientConnectionId == expectedClientConnectionId),
+               ready.sessionId == expectedSessionId,
                ready.keyEpoch == expectedKeyEpoch,
                ready.macDeviceId == expectedMacDeviceId {
                 return ready

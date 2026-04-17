@@ -344,6 +344,8 @@ final class CodexService {
     var selectedModelId: String?
     var selectedReasoningEffort: String?
     var selectedServiceTier: CodexServiceTier?
+    var bridgeControlSnapshot: CodexBridgeControlSnapshot?
+    var bridgeRuntimeSnapshot: CodexBridgeRuntimeSnapshot?
     // Per-chat runtime overrides let the composer diverge from app-wide defaults.
     var threadRuntimeOverridesByThreadID: [String: CodexThreadRuntimeOverride] = [:]
     var selectedAccessMode: CodexAccessMode = .onRequest
