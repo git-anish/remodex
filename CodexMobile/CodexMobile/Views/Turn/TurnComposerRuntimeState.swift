@@ -33,11 +33,12 @@ struct TurnComposerRuntimeState {
         codex: CodexService,
         reasoningDisplayOptions: [TurnComposerReasoningDisplayOption]
     ) -> TurnComposerRuntimeState {
+        let bridgeReadOnly = codex.bridgeControlSnapshot != nil && !codex.isWriterClient
         return TurnComposerRuntimeState(
             reasoningDisplayOptions: reasoningDisplayOptions,
             effectiveReasoningEffort: codex.selectedReasoningEffortForSelectedModel(),
             selectedReasoningEffort: codex.selectedReasoningEffort,
-            reasoningMenuDisabled: reasoningDisplayOptions.isEmpty || codex.selectedModelOption() == nil,
+            reasoningMenuDisabled: bridgeReadOnly || reasoningDisplayOptions.isEmpty || codex.selectedModelOption() == nil,
             selectedServiceTier: codex.selectedServiceTier
         )
     }

@@ -2,11 +2,12 @@
 // Purpose: Debounced Mac desktop refresh controller for Codex.app after phone-authored conversation changes.
 // Layer: CLI helper
 // Exports: CodexDesktopRefresher, readBridgeConfig
-// Depends on: child_process, path, ./rollout-watch
+// Depends on: child_process, path, ./rollout-watch, ./daemon-state
 
 const { execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { readDaemonConfig } = require("./daemon-state");
 const { createThreadRolloutActivityWatcher } = require("./rollout-watch");
 
 const DEFAULT_BUNDLE_ID = "com.openai.codex";
@@ -522,6 +523,7 @@ function readBridgeConfig({
   runtimeRoot = path.resolve(__dirname, ".."),
   fsImpl = fs,
 } = {}) {
+  const daemonConfig = readDaemonConfig({ env, fsImpl }) || {};
   const privateDefaults = readPrivatePackageDefaults({ runtimeRoot, fsImpl });
   const sourceCheckout = isSourceCheckout(runtimeRoot, fsImpl);
   const defaultRelayUrl = sourceCheckout
@@ -532,6 +534,10 @@ function readBridgeConfig({
     "",
     env
   );
+  const relayHeaders = readRelayHeaders({
+    env,
+    fallback: sourceCheckout ? {} : privateDefaults.relayHeaders,
+  });
   const relayUrl = readFirstDefinedEnv(
     ["REMODEX_RELAY", "PHODEX_RELAY"],
     defaultRelayUrl,
@@ -551,9 +557,14 @@ function readBridgeConfig({
     env
   );
   const explicitRefreshEnabled = readOptionalBooleanEnv(["REMODEX_REFRESH_ENABLED"], env);
+  const explicitKeepMacAwakeEnabled = readOptionalBooleanEnv(["REMODEX_KEEP_MAC_AWAKE"], env);
+  const persistedKeepMacAwakeEnabled = typeof daemonConfig.keepMacAwakeEnabled === "boolean"
+    ? daemonConfig.keepMacAwakeEnabled
+    : null;
   // Desktop refresh is opt-in for now because Codex.app still lacks true live updates.
   const defaultRefreshEnabled = false;
   return {
+    relayHeaders,
     relayUrl,
     pushServiceUrl: readFirstDefinedEnv(
       ["REMODEX_PUSH_SERVICE_URL"],
@@ -571,6 +582,9 @@ function readBridgeConfig({
       readFirstDefinedEnv(["REMODEX_REFRESH_DEBOUNCE_MS"], String(DEFAULT_DEBOUNCE_MS), env),
       DEFAULT_DEBOUNCE_MS
     ),
+    keepMacAwakeEnabled: explicitKeepMacAwakeEnabled == null
+      ? (persistedKeepMacAwakeEnabled == null ? true : persistedKeepMacAwakeEnabled)
+      : explicitKeepMacAwakeEnabled,
     codexEndpoint,
     refreshCommand,
     codexBundleId: readFirstDefinedEnv(["REMODEX_CODEX_BUNDLE_ID"], DEFAULT_BUNDLE_ID, env),
@@ -583,6 +597,7 @@ function readPrivatePackageDefaults({ runtimeRoot, fsImpl }) {
   if (!fsImpl.existsSync(defaultsPath)) {
     return {
       relayUrl: "",
+      relayHeaders: {},
       pushServiceUrl: "",
     };
   }
@@ -591,11 +606,13 @@ function readPrivatePackageDefaults({ runtimeRoot, fsImpl }) {
     const parsed = safeParseJSON(fsImpl.readFileSync(defaultsPath, "utf8"));
     return {
       relayUrl: readString(parsed?.relayUrl) || "",
+      relayHeaders: normalizeRelayHeaders(parsed?.relayHeaders),
       pushServiceUrl: readString(parsed?.pushServiceUrl) || "",
     };
   } catch {
     return {
       relayUrl: "",
+      relayHeaders: {},
       pushServiceUrl: "",
     };
   }
@@ -733,6 +750,65 @@ function parseBooleanEnv(value) {
 function parseIntegerEnv(value, fallback) {
   const parsed = Number.parseInt(String(value), 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function readRelayHeaders({ env = process.env, fallback = {} } = {}) {
+  const headers = {
+    ...normalizeRelayHeaders(fallback),
+  };
+  const rawHeaders = readFirstDefinedEnv(
+    ["REMODEX_RELAY_HEADERS", "PHODEX_RELAY_HEADERS"],
+    "",
+    env
+  );
+
+  if (rawHeaders) {
+    const parsed = safeParseJSON(rawHeaders);
+    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+      throw new Error("REMODEX_RELAY_HEADERS must be a JSON object of header names to values.");
+    }
+    Object.assign(headers, normalizeRelayHeaders(parsed));
+  }
+
+  applyHeaderEnvOverride(headers, "CF-Access-Client-Id", [
+    "REMODEX_RELAY_CF_ACCESS_CLIENT_ID",
+    "PHODEX_RELAY_CF_ACCESS_CLIENT_ID",
+  ], env);
+  applyHeaderEnvOverride(headers, "CF-Access-Client-Secret", [
+    "REMODEX_RELAY_CF_ACCESS_CLIENT_SECRET",
+    "PHODEX_RELAY_CF_ACCESS_CLIENT_SECRET",
+  ], env);
+  applyHeaderEnvOverride(headers, "Authorization", [
+    "REMODEX_RELAY_AUTHORIZATION",
+    "PHODEX_RELAY_AUTHORIZATION",
+  ], env);
+
+  return headers;
+}
+
+function applyHeaderEnvOverride(headers, headerName, envKeys, env) {
+  const value = readFirstDefinedEnv(envKeys, "", env);
+  if (value) {
+    headers[headerName] = value;
+  }
+}
+
+function normalizeRelayHeaders(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+
+  const normalized = {};
+  for (const [rawName, rawValue] of Object.entries(value)) {
+    const name = readString(rawName);
+    const headerValue = readString(rawValue);
+    if (!name || !headerValue) {
+      continue;
+    }
+    normalized[name] = headerValue;
+  }
+
+  return normalized;
 }
 
 function extractErrorMessage(error) {

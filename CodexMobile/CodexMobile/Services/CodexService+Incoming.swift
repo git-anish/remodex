@@ -262,6 +262,18 @@ extension CodexService {
         case "thread/tokenUsage/updated":
             handleThreadTokenUsageUpdated(paramsObject)
 
+        case "bridge/control/updated":
+            if let params,
+               let snapshot = decodeModel(CodexBridgeControlSnapshot.self, from: params) {
+                applyBridgeControlSnapshot(snapshot)
+            }
+
+        case "bridge/runtime/updated":
+            if let params,
+               let snapshot = decodeModel(CodexBridgeRuntimeSnapshot.self, from: params) {
+                applyBridgeRuntimeSnapshot(snapshot)
+            }
+
         case "account/updated":
             handleGPTAccountUpdated(paramsObject)
 

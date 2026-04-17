@@ -102,6 +102,8 @@ extension CodexService {
             if secureSession != nil {
                 secureConnectionState = .encrypted
             }
+            await refreshBridgeControlSnapshot()
+            await refreshBridgeRuntimeSnapshot()
 
             startSyncLoop()
             // Push registration is best-effort and talks to the bridge, so it must not
@@ -117,13 +119,15 @@ extension CodexService {
                     allowAvailableBridgeUpdatePrompt: self?.isAppInForeground ?? false
                 )
                 self?.startGPTLoginSyncIfNeeded()
+                await self?.syncBridgeKeepMacAwakePreferenceIfNeeded()
             }
         } catch {
             let shouldResetSavedSession = recordTrustedReconnectFailureIfNeeded(
                 isTrustedReconnectAttempt: isTrustedReconnectAttempt
             )
             presentConnectionErrorIfNeeded(error)
-            await disconnect()
+            // Keep foreground auto-recovery armed across internal reconnect failures.
+            await disconnect(preserveReconnectIntent: shouldAutoReconnectOnForeground)
             if shouldResetSavedSession {
                 recoverTrustedReconnectCandidate()
             }
@@ -156,6 +160,8 @@ extension CodexService {
         hasPresentedThreadForkBridgeUpdatePrompt = false
         hasPresentedMinimumBridgePackageUpdatePrompt = false
         lastPresentedAvailableBridgePackageVersion = nil
+        bridgeControlSnapshot = nil
+        bridgeRuntimeSnapshot = nil
         clearAllRunningState()
         readyThreadIDs.removeAll()
         failedThreadIDs.removeAll()
@@ -180,16 +186,46 @@ extension CodexService {
         failAllPendingRequests(with: CodexServiceError.disconnected)
     }
 
+    func setKeepMacAwakeWhileBridgeRunsPreference(_ enabled: Bool) {
+        keepMacAwakeWhileBridgeRuns = enabled
+        defaults.set(enabled, forKey: Self.keepMacAwakeWhileBridgeRunsDefaultsKey)
+    }
+
+    func updateBridgeKeepMacAwakePreference(_ enabled: Bool) async {
+        setKeepMacAwakeWhileBridgeRunsPreference(enabled)
+        await syncBridgeKeepMacAwakePreferenceIfNeeded(showFailureInUI: true)
+    }
+
+    func syncBridgeKeepMacAwakePreferenceIfNeeded(showFailureInUI: Bool = false) async {
+        guard isConnected else {
+            return
+        }
+
+        let handoffService = DesktopHandoffService(codex: self)
+
+        do {
+            try await handoffService.updateBridgeKeepMacAwakePreference(
+                enabled: keepMacAwakeWhileBridgeRuns
+            )
+        } catch {
+            if showFailureInUI {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
     // Clears the remembered relay pairing when the remote Mac session is gone for good.
     func clearSavedRelaySession() {
         SecureStore.deleteValue(for: CodexSecureKeys.relaySessionId)
         SecureStore.deleteValue(for: CodexSecureKeys.relayUrl)
+        SecureStore.deleteValue(for: CodexSecureKeys.relayHeaders)
         SecureStore.deleteValue(for: CodexSecureKeys.relayMacDeviceId)
         SecureStore.deleteValue(for: CodexSecureKeys.relayMacIdentityPublicKey)
         SecureStore.deleteValue(for: CodexSecureKeys.relayProtocolVersion)
         SecureStore.deleteValue(for: CodexSecureKeys.relayLastAppliedBridgeOutboundSeq)
         relaySessionId = nil
         relayUrl = nil
+        relayHeaders = [:]
         relayMacDeviceId = nil
         relayMacIdentityPublicKey = nil
         relayProtocolVersion = codexSecureProtocolVersion
@@ -378,7 +414,6 @@ extension CodexService {
         cancelCurrentSocketConnection()
 
         let disposition = receiveErrorDisposition(for: error, relayCloseCode: relayCloseCode)
-        let wasTrustedReconnectAttempt = secureConnectionState == .reconnecting
         isConnected = false
         isInitialized = false
         shouldAutoReconnectOnForeground = disposition.shouldAutoReconnectOnForeground
@@ -388,15 +423,9 @@ extension CodexService {
             // Reset volatile secure state so reconnect UI does not keep showing the last encrypted session.
             resetSecureTransportState()
         }
-        if wasTrustedReconnectAttempt && !disposition.shouldClearSavedRelaySession {
-            if recordTrustedReconnectFailureIfNeeded(isTrustedReconnectAttempt: true) {
-                shouldAutoReconnectOnForeground = false
-                connectionRecoveryState = .idle
-                recoverTrustedReconnectCandidate()
-                failAllPendingRequests(with: error)
-                return
-            }
-        } else if disposition.shouldClearSavedRelaySession || !shouldAutoReconnectOnForeground {
+        // Leave trusted reconnect failure accounting to the outer connect attempt so
+        // one transport drop cannot burn the retry budget twice.
+        if disposition.shouldClearSavedRelaySession || !shouldAutoReconnectOnForeground {
             trustedReconnectFailureCount = 0
         }
         connectionRecoveryState = disposition.connectionRecoveryState
@@ -446,15 +475,25 @@ extension CodexService {
         if let threadId = activeThreadId
             ?? resolvedPreferredThreadId
             ?? firstLiveThreadID() {
-            await refreshInFlightTurnState(threadId: threadId)
-            if threadHasActiveOrRunningTurn(threadId) {
-                _ = try? await ensureThreadResumed(threadId: threadId, force: true)
+            let catchupOutcome = await catchUpRunningThreadIfNeeded(
+                threadId: threadId,
+                shouldForceResume: true
+            )
+            if catchupOutcome.isRunning {
+                if !catchupOutcome.didRunForcedResume {
+                    requestImmediateActiveThreadSync(threadId: threadId)
+                }
                 if activeThreadId == threadId {
                     currentOutput = messages(for: threadId)
                         .reversed()
                         .first(where: { $0.role == .assistant && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
                         .text ?? ""
                 }
+            } else if shouldDeferHeavyDisplayHydration(threadId: threadId) {
+                markThreadNeedingCanonicalHistoryReconcile(
+                    threadId,
+                    requestImmediateSync: activeThreadId == threadId
+                )
             }
         }
     }
@@ -538,6 +577,7 @@ extension CodexService {
         postConnectSyncTask?.cancel()
         postConnectSyncTask = nil
         postConnectSyncToken = nil
+        cancelAllPerThreadRefreshWork()
     }
 
     // Avoids wiping thread/runtime state when reconnecting after a socket that already died.
@@ -976,7 +1016,7 @@ extension CodexService {
             return nil
         }
 
-        return "The saved Mac session is temporarily unavailable. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
+        return "Trying to reach your saved Mac. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
     }
 
     func retryableSessionUnavailableMessage(forConnectError error: Error) -> String? {
@@ -984,7 +1024,7 @@ extension CodexService {
             return nil
         }
 
-        return "The saved Mac session is temporarily unavailable. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
+        return "Trying to reach your saved Mac. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
     }
 
     // Surfaces relay-enforced drops that keep the pairing valid but lost the current send.
@@ -1053,9 +1093,14 @@ extension CodexService {
             || isLocalIPv6Host(host)
     }
 
-    // Chooses the most direct relay transport for LAN-style hosts plus private overlays like Tailscale.
-    // Tailscale's 100.64.0.0/10 range should bypass the WebSocket URL path that iOS may proxy.
+    // Chooses the most direct relay transport for LAN-style hosts, private overlays like Tailscale,
+    // and authenticated relays that require custom upgrade headers. Some higher-level iOS websocket
+    // stacks have been unreliable at preserving Access-style headers on the handshake.
     func prefersDirectRelayTransport(for url: URL) -> Bool {
+        if !normalizedRelayHeaders.isEmpty {
+            return true
+        }
+
         guard let host = url.host?.lowercased() else {
             return false
         }

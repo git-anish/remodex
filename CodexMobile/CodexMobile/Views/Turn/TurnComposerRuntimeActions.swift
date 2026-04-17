@@ -13,11 +13,24 @@ struct TurnComposerRuntimeActions {
     let selectServiceTier: (CodexServiceTier?) -> Void
 
     static func resolve(codex: CodexService) -> TurnComposerRuntimeActions {
-        TurnComposerRuntimeActions(
-            selectModel: codex.setSelectedModelId,
-            selectAutomaticReasoning: { codex.setSelectedReasoningEffort(nil) },
-            selectReasoning: { effort in codex.setSelectedReasoningEffort(effort) },
-            selectServiceTier: codex.setSelectedServiceTier
+        let bridgeReadOnly = codex.bridgeControlSnapshot != nil && !codex.isWriterClient
+        return TurnComposerRuntimeActions(
+            selectModel: { model in
+                guard !bridgeReadOnly else { return }
+                codex.setSelectedModelId(model)
+            },
+            selectAutomaticReasoning: {
+                guard !bridgeReadOnly else { return }
+                codex.setSelectedReasoningEffort(nil)
+            },
+            selectReasoning: { effort in
+                guard !bridgeReadOnly else { return }
+                codex.setSelectedReasoningEffort(effort)
+            },
+            selectServiceTier: { tier in
+                guard !bridgeReadOnly else { return }
+                codex.setSelectedServiceTier(tier)
+            }
         )
     }
 }

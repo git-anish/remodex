@@ -15,6 +15,8 @@ struct BridgeSnapshot: Codable, Equatable {
     let launchdPid: Int?
     let daemonConfig: BridgeDaemonConfig?
     let bridgeStatus: BridgeRuntimeStatus?
+    let controlState: BridgeControlState?
+    let runtime: BridgeRuntimeConfigSnapshot?
     let pairingSession: BridgePairingSession?
     let stdoutLogPath: String
     let stderrLogPath: String
@@ -33,6 +35,47 @@ struct BridgeRuntimeStatus: Codable, Equatable {
     let pid: Int?
     let lastError: String?
     let updatedAt: String?
+    let controlState: BridgeControlState?
+    let runtime: BridgeRuntimeConfigSnapshot?
+}
+
+struct BridgeControlState: Codable, Equatable {
+    let macDeviceId: String?
+    let trustedDevices: [BridgeTrustedDevice]
+    let activeConnections: [BridgeActiveConnection]
+    let writer: BridgeActiveConnection?
+    let runtime: BridgeRuntimeConfigSnapshot?
+}
+
+struct BridgeTrustedDevice: Codable, Equatable, Identifiable {
+    let deviceId: String
+    let identityPublicKey: String?
+    let clientType: String?
+    let displayName: String?
+    let firstPairedAt: String?
+    let lastPairedAt: String?
+    let lastSeenAt: String?
+    let revokedAt: String?
+
+    var id: String { deviceId }
+}
+
+struct BridgeActiveConnection: Codable, Equatable, Identifiable {
+    let clientConnectionId: String
+    let deviceId: String
+    let clientType: String?
+    let displayName: String?
+    let connectedAt: Double?
+    let isWriter: Bool?
+
+    var id: String { clientConnectionId }
+}
+
+struct BridgeRuntimeConfigSnapshot: Codable, Equatable {
+    let model: String?
+    let reasoningEffort: String?
+    let serviceTier: String?
+    let source: String?
 }
 
 struct BridgePairingSession: Codable, Equatable {
@@ -169,6 +212,14 @@ extension BridgeSnapshot {
     var stateDirectoryPath: String {
         let stderrURL = URL(fileURLWithPath: stderrLogPath)
         return stderrURL.deletingLastPathComponent().deletingLastPathComponent().path
+    }
+
+    var effectiveControlState: BridgeControlState? {
+        controlState ?? bridgeStatus?.controlState
+    }
+
+    var effectiveRuntimeSnapshot: BridgeRuntimeConfigSnapshot? {
+        runtime ?? bridgeStatus?.runtime ?? effectiveControlState?.runtime
     }
 
     var relayKindLabel: String {

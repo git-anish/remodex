@@ -252,7 +252,10 @@ extension CodexService {
                     if !data.isEmpty {
                         self.manualWebSocketReadBuffer.append(data)
                         do {
-                            try await self.drainManualWebSocketFrames(on: connection)
+                            let didHandleClose = try await self.drainManualWebSocketFrames(on: connection)
+                            if didHandleClose {
+                                return
+                            }
                         } catch {
                             self.handleReceiveError(error)
                             return
@@ -323,7 +326,14 @@ extension CodexService {
         case .manualTCP:
             return try await establishManualTCPWebSocketConnection(url: url, token: token, role: role)
         case .networkWebSocket:
-            return try await establishNWWebSocketConnection(url: url, token: token, role: role)
+            do {
+                return try await establishNWWebSocketConnection(url: url, token: token, role: role)
+            } catch {
+                codexLogPairingTransport(
+                    "NWConnection websocket failed; retrying with URLSessionWebSocketTask: \(urlSessionWebSocketDebugDescription(for: error))"
+                )
+                return try await establishURLSessionWebSocketConnection(url: url, token: token, role: role)
+            }
         }
     }
 
@@ -390,12 +400,7 @@ extension CodexService {
         // Network.framework defaults this low enough to reject larger encrypted envelopes.
         webSocketOptions.maximumMessageSize = codexWebSocketMaximumMessageSizeBytes
 
-        var additionalHeaders: [(name: String, value: String)] = []
-        if let role, !role.isEmpty {
-            additionalHeaders.append((name: "x-role", value: role))
-        } else if !token.isEmpty {
-            additionalHeaders.append((name: "Authorization", value: "Bearer \(token)"))
-        }
+        let additionalHeaders = relayRequestHeaders(token: token, role: role)
         if !additionalHeaders.isEmpty {
             webSocketOptions.setAdditionalHeaders(additionalHeaders)
         }
@@ -443,10 +448,8 @@ extension CodexService {
         role: String? = nil
     ) async throws -> CodexWebSocketTransport {
         var request = URLRequest(url: url)
-        if let role, !role.isEmpty {
-            request.setValue(role, forHTTPHeaderField: "x-role")
-        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        for header in relayRequestHeaders(token: token, role: role) {
+            request.setValue(header.value, forHTTPHeaderField: header.name)
         }
 
         let configuration = URLSessionConfiguration.default
@@ -630,10 +633,8 @@ extension CodexService {
             "Sec-WebSocket-Key: \(key)",
             "Sec-WebSocket-Version: 13",
         ]
-        if let role, !role.isEmpty {
-            requestLines.append("x-role: \(role)")
-        } else if !token.isEmpty {
-            requestLines.append("Authorization: Bearer \(token)")
+        for header in relayRequestHeaders(token: token, role: role) {
+            requestLines.append("\(header.name): \(header.value)")
         }
         requestLines.append(contentsOf: ["", ""])
 
@@ -716,7 +717,28 @@ extension CodexService {
         }
     }
 
-    func drainManualWebSocketFrames(on connection: NWConnection) async throws {
+    private func relayRequestHeaders(token: String, role: String?) -> [(name: String, value: String)] {
+        var headers = normalizedRelayHeaders
+
+        if let role, !role.isEmpty {
+            headers["x-role"] = role
+        } else {
+            let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedToken.isEmpty {
+                headers["Authorization"] = "Bearer \(trimmedToken)"
+            }
+        }
+
+        return headers
+            .map { (name: $0.key, value: $0.value) }
+            .sorted { lhs, rhs in
+                lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    // Preserves relay close semantics on the raw TCP websocket path so `.local` reconnects
+    // reuse the same retry / re-pair policy as the higher-level websocket transports.
+    func drainManualWebSocketFrames(on connection: NWConnection) async throws -> Bool {
         while let frame = parseManualWebSocketFrame(from: &manualWebSocketReadBuffer) {
             switch frame.opcode {
             case 0x1:
@@ -725,7 +747,11 @@ extension CodexService {
                     processIncomingWireText(text)
                 }
             case 0x8:
-                throw CodexServiceError.disconnected
+                handleReceiveError(
+                    CodexServiceError.disconnected,
+                    relayCloseCode: relayCloseCode(fromManualWebSocketClosePayload: frame.payload)
+                )
+                return true
             case 0x9:
                 try await sendManualWebSocketFrame(opcode: 0xA, payload: frame.payload, on: connection)
             case 0xA:
@@ -734,6 +760,8 @@ extension CodexService {
                 break
             }
         }
+
+        return false
     }
 
     func parseManualWebSocketFrame(from buffer: inout Data) -> (opcode: UInt8, payload: Data)? {
@@ -782,6 +810,23 @@ extension CodexService {
         }
 
         return (opcode: opcode, payload: payload)
+    }
+
+    // Pulls relay-owned custom close codes out of raw websocket close payloads on the direct transport.
+    func relayCloseCode(fromManualWebSocketClosePayload payload: Data) -> NWProtocolWebSocket.CloseCode? {
+        guard payload.count >= 2 else {
+            return nil
+        }
+
+        let rawValue = (UInt16(payload[payload.startIndex]) << 8) | UInt16(payload[payload.startIndex + 1])
+        if rawValue >= 4000 {
+            return .privateCode(rawValue)
+        }
+        if rawValue >= 3000 {
+            return .applicationCode(rawValue)
+        }
+
+        return nil
     }
 
     func sendManualWebSocketFrame(opcode: UInt8, payload: Data, on connection: NWConnection) async throws {

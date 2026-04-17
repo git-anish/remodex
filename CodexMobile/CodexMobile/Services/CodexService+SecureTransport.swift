@@ -7,6 +7,7 @@
 import CryptoKit
 import Foundation
 import Security
+import UIKit
 
 extension CodexService {
     // Completes the secure handshake before any JSON-RPC traffic is sent over the relay.
@@ -38,17 +39,25 @@ extension CodexService {
             expectedMacIdentityPublicKey = pairingPublicKey
             secureConnectionState = .handshaking
         }
+        debugSecureLog(
+            "handshake-start mode=\(handshakeMode.rawValue) session=\(shortSecureId(sessionId)) "
+            + "mac=\(shortSecureId(macDeviceId)) phone=\(shortSecureId(phoneIdentityState.phoneDeviceId)) "
+            + "relayHost=\(normalizedRelayURL.flatMap { URL(string: $0)?.host } ?? "unknown")"
+        )
 
         let phoneEphemeralPrivateKey = Curve25519.KeyAgreement.PrivateKey()
         let clientNonce = randomSecureNonce()
         let clientHello = SecureClientHello(
             protocolVersion: relayProtocolVersion,
             sessionId: sessionId,
+            clientConnectionId: currentClientConnectionId,
             handshakeMode: handshakeMode,
             phoneDeviceId: phoneIdentityState.phoneDeviceId,
             phoneIdentityPublicKey: phoneIdentityState.phoneIdentityPublicKey,
             phoneEphemeralPublicKey: phoneEphemeralPrivateKey.publicKey.rawRepresentation.base64EncodedString(),
-            clientNonce: clientNonce.base64EncodedString()
+            clientNonce: clientNonce.base64EncodedString(),
+            clientType: resolvedLocalClientType(),
+            clientDisplayName: resolvedLocalClientDisplayName()
         )
         pendingHandshake = CodexPendingHandshake(
             mode: handshakeMode,
@@ -56,9 +65,17 @@ extension CodexService {
             phoneEphemeralPrivateKey: phoneEphemeralPrivateKey,
             phoneDeviceId: phoneIdentityState.phoneDeviceId
         )
+        debugSecureLog(
+            "sending clientHello session=\(shortSecureId(sessionId)) "
+            + "nonce=\(shortTranscriptDigest(clientNonce)) "
+            + "protocol=\(relayProtocolVersion)"
+        )
         try await sendWireControlMessage(clientHello)
+        debugSecureLog("clientHello-sent session=\(shortSecureId(sessionId))")
 
+        debugSecureLog("awaiting serverHello session=\(shortSecureId(sessionId))")
         let serverHello = try await waitForMatchingServerHello(
+            expectedClientConnectionId: currentClientConnectionId,
             expectedSessionId: sessionId,
             expectedMacDeviceId: macDeviceId,
             expectedMacIdentityPublicKey: expectedMacIdentityPublicKey,
@@ -67,6 +84,11 @@ extension CodexService {
             phoneDeviceId: phoneIdentityState.phoneDeviceId,
             phoneIdentityPublicKey: phoneIdentityState.phoneIdentityPublicKey,
             phoneEphemeralPublicKey: clientHello.phoneEphemeralPublicKey
+        )
+        debugSecureLog(
+            "received serverHello session=\(shortSecureId(serverHello.sessionId)) "
+            + "mode=\(serverHello.handshakeMode.rawValue) keyEpoch=\(serverHello.keyEpoch) "
+            + "mac=\(shortSecureId(serverHello.macDeviceId))"
         )
         guard serverHello.protocolVersion == codexSecureProtocolVersion else {
             presentBridgeUpdatePrompt(
@@ -136,17 +158,28 @@ extension CodexService {
         )
         let phoneSignatureData = try phonePrivateKey.signature(for: codexClientAuthTranscript(from: transcriptBytes))
         let clientAuth = SecureClientAuth(
+            clientConnectionId: currentClientConnectionId,
             sessionId: sessionId,
             phoneDeviceId: phoneIdentityState.phoneDeviceId,
             keyEpoch: serverHello.keyEpoch,
             phoneSignature: phoneSignatureData.base64EncodedString()
         )
+        debugSecureLog(
+            "sending clientAuth session=\(shortSecureId(sessionId)) keyEpoch=\(serverHello.keyEpoch)"
+        )
         try await sendWireControlMessage(clientAuth)
+        debugSecureLog(
+            "awaiting secureReady session=\(shortSecureId(sessionId)) keyEpoch=\(serverHello.keyEpoch)"
+        )
 
         _ = try await waitForMatchingSecureReady(
+            expectedClientConnectionId: currentClientConnectionId,
             expectedSessionId: sessionId,
             expectedKeyEpoch: serverHello.keyEpoch,
             expectedMacDeviceId: macDeviceId
+        )
+        debugSecureLog(
+            "received secureReady session=\(shortSecureId(sessionId)) keyEpoch=\(serverHello.keyEpoch)"
         )
 
         let macEphemeralPublicKey = try Curve25519.KeyAgreement.PublicKey(
@@ -196,10 +229,14 @@ extension CodexService {
 
         try await sendWireControlMessage(
             SecureResumeState(
+                clientConnectionId: currentClientConnectionId,
                 sessionId: sessionId,
                 keyEpoch: serverHello.keyEpoch,
                 lastAppliedBridgeOutboundSeq: lastAppliedBridgeOutboundSeq
             )
+        )
+        debugSecureLog(
+            "handshake-complete session=\(shortSecureId(sessionId)) keyEpoch=\(serverHello.keyEpoch)"
         )
     }
 
@@ -244,6 +281,7 @@ extension CodexService {
             keyEpoch: secureSession.keyEpoch,
             sender: "iphone",
             counter: secureSession.nextOutboundCounter,
+            clientConnectionId: currentClientConnectionId,
             ciphertext: sealedBox.ciphertext.base64EncodedString(),
             tag: sealedBox.tag.base64EncodedString()
         )
@@ -260,12 +298,15 @@ extension CodexService {
     func rememberRelayPairing(_ payload: CodexPairingQRPayload) {
         SecureStore.writeString(payload.sessionId, for: CodexSecureKeys.relaySessionId)
         SecureStore.writeString(payload.relay, for: CodexSecureKeys.relayUrl)
+        let normalizedRelayHeaders = codexNormalizedRelayHeaders(payload.relayHeaders)
+        SecureStore.writeCodable(normalizedRelayHeaders, for: CodexSecureKeys.relayHeaders)
         SecureStore.writeString(payload.macDeviceId, for: CodexSecureKeys.relayMacDeviceId)
         SecureStore.writeString(payload.macIdentityPublicKey, for: CodexSecureKeys.relayMacIdentityPublicKey)
         SecureStore.writeString(String(codexSecureProtocolVersion), for: CodexSecureKeys.relayProtocolVersion)
         SecureStore.writeString("0", for: CodexSecureKeys.relayLastAppliedBridgeOutboundSeq)
         relaySessionId = payload.sessionId
         relayUrl = payload.relay
+        relayHeaders = normalizedRelayHeaders
         relayMacDeviceId = payload.macDeviceId
         relayMacIdentityPublicKey = payload.macIdentityPublicKey
         relayProtocolVersion = codexSecureProtocolVersion
@@ -274,6 +315,13 @@ extension CodexService {
         trustedReconnectFailureCount = 0
         secureConnectionState = trustedMacRegistry.records[payload.macDeviceId] == nil ? .handshaking : .trustedMac
         secureMacFingerprint = codexSecureFingerprint(for: payload.macIdentityPublicKey)
+        let expiresAt = Date(timeIntervalSince1970: TimeInterval(payload.expiresAt) / 1000)
+        debugSecureLog(
+            "remember-pairing session=\(shortSecureId(payload.sessionId)) mac=\(shortSecureId(payload.macDeviceId)) "
+            + "relayHost=\(URL(string: payload.relay)?.host ?? "unknown") "
+            + "expiresAt=\(ISO8601DateFormatter().string(from: expiresAt)) "
+            + "headerNames=\(normalizedRelayHeaders.keys.sorted().joined(separator: ","))"
+        )
     }
 
     // Resets volatile secure state while preserving the trusted-device registry.
@@ -359,14 +407,92 @@ extension CodexService {
     }
 
     // Persists the resolved live relay session and resets replay cursors when the live session changed.
-    func applyResolvedTrustedSession(_ resolved: CodexTrustedSessionResolveResponse, relayURL: String) {
+    func applyResolvedTrustedSession(
+        _ resolved: CodexTrustedSessionResolveResponse,
+        relayURL: String,
+        relayHeaders: [String: String] = [:]
+    ) {
         let previousSessionId = normalizedRelaySessionId
         let shouldResetReplayCursor = previousSessionId == nil || previousSessionId != resolved.sessionId
         if shouldResetReplayCursor {
             SecureStore.writeString("0", for: CodexSecureKeys.relayLastAppliedBridgeOutboundSeq)
             lastAppliedBridgeOutboundSeq = 0
         }
-        rememberResolvedTrustedSession(resolved, relayURL: relayURL)
+        rememberResolvedTrustedSession(
+            resolved,
+            relayURL: relayURL,
+            relayHeaders: codexNormalizedRelayHeaders(relayHeaders)
+        )
+    }
+
+    // Resolves a short manual pairing code through the best-known relay for this app instance.
+    func resolvePairingCode(_ code: String) async throws -> CodexPairingQRPayload {
+        let normalizedCode = code
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        guard !normalizedCode.isEmpty else {
+            throw CodexSecureTransportError.invalidQR("Enter a valid pairing code.")
+        }
+
+        guard let relayURL = preferredPairingCodeRelayURL,
+              let resolveURL = pairingCodeResolveURL(from: relayURL) else {
+            throw CodexSecureTransportError.invalidQR(
+                "This iPhone does not know which relay to ask for that pairing code yet. Scan the QR code instead."
+            )
+        }
+
+        var request = URLRequest(url: resolveURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["code": normalizedCode])
+
+        let session = trustedSessionResolveURLSession(for: resolveURL)
+        defer { session.invalidateAndCancel() }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw CodexSecureTransportError.invalidQR("Could not reach the relay for this pairing code. Try again or scan the QR code.")
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw CodexSecureTransportError.invalidQR("The relay returned an invalid response for this pairing code.")
+        }
+
+        if (200..<300).contains(httpResponse.statusCode),
+           let resolved = try? JSONDecoder().decode(CodexPairingCodeResolveResponse.self, from: data),
+           resolved.ok {
+            return CodexPairingQRPayload(
+                v: resolved.v,
+                relay: relayURL,
+                sessionId: resolved.sessionId,
+                macDeviceId: resolved.macDeviceId,
+                macIdentityPublicKey: resolved.macIdentityPublicKey,
+                expiresAt: resolved.expiresAt
+            )
+        }
+
+        let errorResponse = try? JSONDecoder().decode(CodexRelayErrorResponse.self, from: data)
+        switch errorResponse?.code {
+        case "pairing_code_expired":
+            throw CodexSecureTransportError.invalidQR("This pairing code has expired. Generate a new one from the Mac bridge.")
+        case "pairing_code_unavailable":
+            throw CodexSecureTransportError.invalidQR("That pairing code is not available right now. Make sure your Mac bridge is running and try again.")
+        default:
+            if httpResponse.statusCode == 404 {
+                throw CodexSecureTransportError.invalidQR("This relay does not support pairing codes yet. Scan the QR code instead.")
+            }
+            throw CodexSecureTransportError.invalidQR(
+                errorResponse?.error ?? "The relay could not resolve that pairing code."
+            )
+        }
     }
 }
 
@@ -385,7 +511,14 @@ private extension CodexService {
         guard let text = String(data: data, encoding: .utf8) else {
             throw CodexSecureTransportError.invalidHandshake("Unable to encode the secure Remodex control payload.")
         }
-        try await sendRawText(text)
+        let kind = wireMessageKind(from: text) ?? String(describing: Value.self)
+        debugSecureLog("sending-control kind=\(kind)")
+        do {
+            try await sendRawText(text)
+        } catch {
+            debugSecureLog("sending-control-failed kind=\(kind) error=\(error.localizedDescription)")
+            throw error
+        }
     }
 
     func waitForSecureControlMessage(kind: String, timeoutSeconds: TimeInterval = 12) async throws -> String {
@@ -398,11 +531,13 @@ private extension CodexService {
         if var buffered = bufferedSecureControlMessages[kind], !buffered.isEmpty {
             let first = buffered.removeFirst()
             bufferedSecureControlMessages[kind] = buffered
+            debugSecureLog("using-buffered-control kind=\(kind)")
             return first
         }
 
         let waiterID = UUID()
         let timeoutMessage = "Timed out waiting for the secure Remodex \(kind) message."
+        debugSecureLog("waiting-control kind=\(kind) timeoutSeconds=\(Int(timeoutSeconds))")
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             pendingSecureControlContinuations[kind, default: []].append(
@@ -412,6 +547,7 @@ private extension CodexService {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 guard let self else { return }
+                self.debugSecureLog("waiting-control-timeout kind=\(kind)")
                 self.resumePendingSecureControlWaiterIfNeeded(
                     kind: kind,
                     waiterID: waiterID,
@@ -422,9 +558,18 @@ private extension CodexService {
     }
 
     func bufferSecureControlMessage(kind: String, rawText: String) {
+        debugSecureLog("received-control kind=\(kind)")
         if kind == "secureError",
            let secureError = try? decodeSecureControl(SecureErrorMessage.self, from: rawText) {
+            if let clientConnectionId = secureError.clientConnectionId,
+               !clientConnectionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               clientConnectionId != currentClientConnectionId {
+                return
+            }
             lastErrorMessage = secureError.message
+            debugSecureLog(
+                "received-secureError code=\(secureError.code) message=\(secureError.message)"
+            )
             if secureError.code == "update_required" {
                 secureConnectionState = .updateRequired
                 presentBridgeUpdatePrompt(message: secureError.message)
@@ -491,6 +636,7 @@ private extension CodexService {
               envelope.sessionId == secureSession.sessionId,
               envelope.keyEpoch == secureSession.keyEpoch,
               envelope.sender == "mac",
+              (envelope.clientConnectionId == nil || envelope.clientConnectionId == currentClientConnectionId),
               envelope.counter > secureSession.lastInboundCounter else {
             lastErrorMessage = "The secure Remodex payload could not be verified."
             secureConnectionState = .rePairRequired
@@ -537,6 +683,7 @@ private extension CodexService {
             macIdentityPublicKey: publicKey,
             lastPairedAt: Date(),
             relayURL: relayURL ?? existing?.relayURL,
+            relayHeaders: normalizedRelayHeaders.isEmpty ? existing?.relayHeaders : normalizedRelayHeaders,
             displayName: displayName ?? existing?.displayName,
             lastResolvedSessionId: existing?.lastResolvedSessionId,
             lastResolvedAt: existing?.lastResolvedAt,
@@ -548,6 +695,28 @@ private extension CodexService {
         secureMacFingerprint = codexSecureFingerprint(for: publicKey)
     }
 
+    func resolvedLocalClientType() -> CodexRemoteClientType {
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            return .mac
+        }
+        switch UIDevice.current.userInterfaceIdiom {
+        case .pad:
+            return .ipad
+        default:
+            return .iphone
+        }
+    }
+
+    func resolvedLocalClientDisplayName() -> String {
+        switch resolvedLocalClientType() {
+        case .mac:
+            return UIDevice.current.name.isEmpty ? "This Mac" : UIDevice.current.name
+        case .ipad:
+            return UIDevice.current.name.isEmpty ? "This iPad" : UIDevice.current.name
+        case .iphone:
+            return UIDevice.current.name.isEmpty ? "This iPhone" : UIDevice.current.name
+        }
+    }
     // Resolves the live relay session for the preferred trusted Mac before we reconnect the socket.
     func resolveTrustedMacSessionImpl() async throws -> CodexTrustedSessionResolveResponse {
         guard let trustedMac = preferredTrustedMacRecord else {
@@ -560,6 +729,8 @@ private extension CodexService {
         guard let resolveURL = trustedSessionResolveURL(from: relayURL) else {
             throw CodexTrustedSessionResolveError.invalidResponse("The trusted Mac relay URL is invalid.")
         }
+        let trustedRelayHeaders = codexNormalizedRelayHeaders(trustedMac.relayHeaders)
+        let relayHeaders = trustedRelayHeaders.isEmpty ? normalizedRelayHeaders : trustedRelayHeaders
 
         let nonce = UUID().uuidString
         let timestamp = Int64(Date().timeIntervalSince1970 * 1_000)
@@ -588,6 +759,9 @@ private extension CodexService {
         request.httpMethod = "POST"
         request.timeoutInterval = 8
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (headerName, headerValue) in relayHeaders {
+            request.setValue(headerValue, forHTTPHeaderField: headerName)
+        }
         request.httpBody = try JSONEncoder().encode(requestBody)
 
         let session = trustedSessionResolveURLSession(for: resolveURL)
@@ -617,7 +791,7 @@ private extension CodexService {
                   resolved.ok else {
                 throw CodexTrustedSessionResolveError.invalidResponse("The trusted Mac relay returned malformed session data.")
             }
-            applyResolvedTrustedSession(resolved, relayURL: relayURL)
+            applyResolvedTrustedSession(resolved, relayURL: relayURL, relayHeaders: relayHeaders)
             return resolved
         }
 
@@ -646,14 +820,20 @@ private extension CodexService {
         }
     }
 
-    private func rememberResolvedTrustedSession(_ resolved: CodexTrustedSessionResolveResponse, relayURL: String) {
+    private func rememberResolvedTrustedSession(
+        _ resolved: CodexTrustedSessionResolveResponse,
+        relayURL: String,
+        relayHeaders: [String: String]
+    ) {
         SecureStore.writeString(resolved.sessionId, for: CodexSecureKeys.relaySessionId)
         SecureStore.writeString(relayURL, for: CodexSecureKeys.relayUrl)
+        SecureStore.writeCodable(relayHeaders, for: CodexSecureKeys.relayHeaders)
         SecureStore.writeString(resolved.macDeviceId, for: CodexSecureKeys.relayMacDeviceId)
         SecureStore.writeString(resolved.macIdentityPublicKey, for: CodexSecureKeys.relayMacIdentityPublicKey)
         SecureStore.writeString(String(codexSecureProtocolVersion), for: CodexSecureKeys.relayProtocolVersion)
         relaySessionId = resolved.sessionId
         relayUrl = relayURL
+        self.relayHeaders = relayHeaders
         relayMacDeviceId = resolved.macDeviceId
         relayMacIdentityPublicKey = resolved.macIdentityPublicKey
         relayProtocolVersion = codexSecureProtocolVersion
@@ -666,6 +846,7 @@ private extension CodexService {
 
         if var trustedMac = trustedMacRegistry.records[resolved.macDeviceId] {
             trustedMac.relayURL = relayURL
+            trustedMac.relayHeaders = relayHeaders
             trustedMac.displayName = resolved.displayName ?? trustedMac.displayName
             trustedMac.lastResolvedSessionId = resolved.sessionId
             trustedMac.lastResolvedAt = Date()
@@ -697,6 +878,40 @@ private extension CodexService {
         return components.url
     }
 
+    private var preferredPairingCodeRelayURL: String? {
+        if let normalizedRelayURL {
+            return normalizedRelayURL
+        }
+        if let trustedRelayURL = preferredTrustedMacRecord?.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trustedRelayURL.isEmpty {
+            return trustedRelayURL
+        }
+        let defaultRelayURL = AppEnvironment.relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return defaultRelayURL.isEmpty ? nil : defaultRelayURL
+    }
+
+    private func pairingCodeResolveURL(from relayURL: String) -> URL? {
+        guard var components = URLComponents(string: relayURL) else {
+            return nil
+        }
+
+        if components.scheme == "wss" {
+            components.scheme = "https"
+        } else if components.scheme == "ws" {
+            components.scheme = "http"
+        }
+
+        let pathComponents = components.path.split(separator: "/").map(String.init)
+        if pathComponents.last == "relay" {
+            let prefix = pathComponents.dropLast()
+            components.path = "/" + (prefix + ["v1", "pairing", "code", "resolve"]).joined(separator: "/")
+        } else {
+            components.path = "/v1/pairing/code/resolve"
+        }
+
+        return components.url
+    }
+
     // Uses a non-proxying URLSession for local/private-overlay relays so trusted reconnect
     // avoids the same iOS proxy path that can break direct websocket pairing.
     private func trustedSessionResolveURLSession(for url: URL) -> URLSession {
@@ -718,6 +933,7 @@ private extension CodexService {
     /// across a phone disconnect/reconnect) are silently discarded until the correct one
     /// arrives or the per-message 12-second timeout fires.
     func waitForMatchingServerHello(
+        expectedClientConnectionId: String,
         expectedSessionId: String,
         expectedMacDeviceId: String,
         expectedMacIdentityPublicKey: String,
@@ -730,6 +946,11 @@ private extension CodexService {
         while true {
             let raw = try await waitForSecureControlMessage(kind: "serverHello")
             let hello = try decodeSecureControl(SecureServerHello.self, from: raw)
+            if let clientConnectionId = hello.clientConnectionId,
+               clientConnectionId != expectedClientConnectionId {
+                debugSecureLog("discarding stale serverHello (clientConnectionId mismatch)")
+                continue
+            }
             if let echoedNonce = hello.clientNonce, echoedNonce != expectedClientNonce {
                 debugSecureLog("discarding stale serverHello (clientNonce mismatch)")
                 continue
@@ -798,6 +1019,7 @@ private extension CodexService {
     /// Stale secureReady messages from previous sessions are discarded until the
     /// correct one arrives or the per-message 12-second timeout fires.
     func waitForMatchingSecureReady(
+        expectedClientConnectionId: String,
         expectedSessionId: String,
         expectedKeyEpoch: Int,
         expectedMacDeviceId: String
@@ -805,7 +1027,8 @@ private extension CodexService {
         while true {
             let raw = try await waitForSecureControlMessage(kind: "secureReady")
             let ready = try decodeSecureControl(SecureReadyMessage.self, from: raw)
-            if ready.sessionId == expectedSessionId,
+            if (ready.clientConnectionId == nil || ready.clientConnectionId == expectedClientConnectionId),
+               ready.sessionId == expectedSessionId,
                ready.keyEpoch == expectedKeyEpoch,
                ready.macDeviceId == expectedMacDeviceId {
                 return ready

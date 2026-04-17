@@ -32,6 +32,24 @@ test("readBridgeConfig keeps safe defaults and explicit overrides", () => {
       },
     },
   });
+  const persistedKeepAwakeConfig = readBridgeConfig({
+    env: {
+      REMODEX_DEVICE_STATE_DIR: "/tmp/remodex-state",
+    },
+    platform: "darwin",
+    runtimeRoot: "/tmp/remodex-package",
+    fsImpl: {
+      existsSync(targetPath) {
+        return targetPath === "/tmp/remodex-state/daemon-config.json";
+      },
+      readFileSync(targetPath) {
+        if (targetPath === "/tmp/remodex-state/daemon-config.json") {
+          return JSON.stringify({ keepMacAwakeEnabled: false });
+        }
+        throw new Error("unexpected read");
+      },
+    },
+  });
   const macEndpointConfig = readBridgeConfig({
     env: { REMODEX_CODEX_ENDPOINT: "ws://localhost:8080" },
     platform: "darwin",
@@ -83,6 +101,7 @@ test("readBridgeConfig keeps safe defaults and explicit overrides", () => {
     env: {
       REMODEX_REFRESH_COMMAND: "echo refresh",
       REMODEX_REFRESH_ENABLED: "false",
+      REMODEX_KEEP_MAC_AWAKE: "false",
     },
     platform: "darwin",
     runtimeRoot: "/tmp/remodex-package",
@@ -94,13 +113,16 @@ test("readBridgeConfig keeps safe defaults and explicit overrides", () => {
     },
   });
   assert.equal(macConfig.refreshEnabled, false);
+  assert.equal(macConfig.keepMacAwakeEnabled, true);
   assert.equal(macConfig.relayUrl, "");
   assert.equal(macConfig.pushServiceUrl, "");
+  assert.equal(persistedKeepAwakeConfig.keepMacAwakeEnabled, false);
   assert.equal(macEndpointConfig.refreshEnabled, false);
   assert.equal(linuxConfig.refreshEnabled, false);
   assert.equal(linuxCommandConfig.refreshEnabled, false);
   assert.equal(explicitOnConfig.refreshEnabled, true);
   assert.equal(explicitOffConfig.refreshEnabled, false);
+  assert.equal(explicitOffConfig.keepMacAwakeEnabled, false);
 });
 
 test("readBridgeConfig uses only the packaged relay default outside a source checkout", () => {
@@ -197,6 +219,49 @@ test("readBridgeConfig disables managed push defaults when a self-hosted relay o
 
   assert.equal(config.relayUrl, "wss://self-host.example/relay");
   assert.equal(config.pushServiceUrl, "");
+});
+
+test("readBridgeConfig loads Cloudflare Access relay headers from env", () => {
+  const config = readBridgeConfig({
+    env: {
+      REMODEX_RELAY_CF_ACCESS_CLIENT_ID: "client-id-123",
+      REMODEX_RELAY_CF_ACCESS_CLIENT_SECRET: "client-secret-456",
+    },
+    runtimeRoot: "/workspace/phodex-bridge",
+    fsImpl: {
+      existsSync() {
+        return false;
+      },
+    },
+  });
+
+  assert.deepEqual(config.relayHeaders, {
+    "CF-Access-Client-Id": "client-id-123",
+    "CF-Access-Client-Secret": "client-secret-456",
+  });
+});
+
+test("readBridgeConfig merges generic relay headers with explicit Cloudflare env overrides", () => {
+  const config = readBridgeConfig({
+    env: {
+      REMODEX_RELAY_HEADERS: JSON.stringify({
+        "CF-Access-Client-Id": "stale-id",
+        "X-Relay-Test": "ok",
+      }),
+      REMODEX_RELAY_CF_ACCESS_CLIENT_ID: "fresh-id",
+    },
+    runtimeRoot: "/workspace/phodex-bridge",
+    fsImpl: {
+      existsSync() {
+        return false;
+      },
+    },
+  });
+
+  assert.deepEqual(config.relayHeaders, {
+    "CF-Access-Client-Id": "fresh-id",
+    "X-Relay-Test": "ok",
+  });
 });
 
 test("thread/start falls back once to the new-thread route when thread id is still unknown", async () => {

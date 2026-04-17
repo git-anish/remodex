@@ -18,12 +18,16 @@ const {
   verify,
 } = require("crypto");
 const {
-  getTrustedPhonePublicKey,
-  rememberTrustedPhone,
+  getTrustedDevice,
+  getTrustedDevicePublicKey,
+  listTrustedDevices,
+  rememberTrustedDevice,
+  revokeTrustedDevice,
+  updateTrustedDeviceLastSeen,
 } = require("./secure-device-state");
 
-const PAIRING_QR_VERSION = 2;
-const SECURE_PROTOCOL_VERSION = 1;
+const PAIRING_QR_VERSION = 3;
+const SECURE_PROTOCOL_VERSION = 2;
 const HANDSHAKE_TAG = "remodex-e2ee-v1";
 const HANDSHAKE_MODE_QR_BOOTSTRAP = "qr_bootstrap";
 const HANDSHAKE_MODE_TRUSTED_RECONNECT = "trusted_reconnect";
@@ -36,16 +40,16 @@ const MAX_BRIDGE_OUTBOUND_BYTES = 10 * 1024 * 1024;
 function createBridgeSecureTransport({
   sessionId,
   relayUrl,
+  relayHeaders = {},
   deviceState,
-  onTrustedPhoneUpdate = null,
+  onTrustedDeviceUpdate = null,
+  onClientSessionReady = null,
+  onClientSessionClosed = null,
 }) {
   let currentDeviceState = deviceState;
-  let pendingHandshake = null;
-  let activeSession = null;
+  const pendingHandshakes = new Map();
+  const activeSessions = new Map();
   let liveSendWireMessage = null;
-  // Tracks the highest bridge seq the phone has definitely acked, so replay
-  // decisions never depend on best-effort local socket writes.
-  let lastRelayedBridgeOutboundSeq = 0;
   let currentPairingExpiresAt = Date.now() + MAX_PAIRING_AGE_MS;
   let nextKeyEpoch = 1;
   let nextBridgeOutboundSeq = 1;
@@ -54,7 +58,11 @@ function createBridgeSecureTransport({
 
   function createPairingPayload() {
     currentPairingExpiresAt = Date.now() + MAX_PAIRING_AGE_MS;
-    return {
+    console.log(
+      `[remodex] pairing payload created session=${shortId(sessionId)} `
+      + `expiresAt=${new Date(currentPairingExpiresAt).toISOString()}`
+    );
+    const pairingPayload = {
       v: PAIRING_QR_VERSION,
       relay: relayUrl,
       sessionId,
@@ -62,6 +70,10 @@ function createBridgeSecureTransport({
       macIdentityPublicKey: currentDeviceState.macIdentityPublicKey,
       expiresAt: currentPairingExpiresAt,
     };
+    if (Object.keys(relayHeaders).length > 0) {
+      pairingPayload.relayHeaders = relayHeaders;
+    }
+    return pairingPayload;
   }
 
   function handleIncomingWireMessage(rawMessage, { sendControlMessage, onApplicationMessage }) {
@@ -99,7 +111,7 @@ function createBridgeSecureTransport({
     }
   }
 
-  function queueOutboundApplicationMessage(payloadText, sendWireMessage) {
+  function queueOutboundApplicationMessage(payloadText, sendWireMessage, { clientConnectionId = "" } = {}) {
     const normalizedPayload = normalizeNonEmptyString(payloadText);
     if (!normalizedPayload) {
       return;
@@ -115,17 +127,36 @@ function createBridgeSecureTransport({
     outboundBufferBytes += bufferEntry.sizeBytes;
     trimOutboundBuffer();
 
-    const liveSessionSender = activeSession?.sendWireMessage;
-    const effectiveSendWireMessage = typeof liveSessionSender === "function"
-      ? liveSessionSender
-      : sendWireMessage;
-    if (activeSession?.isResumed && typeof effectiveSendWireMessage === "function") {
-      sendBufferedEntry(bufferEntry, effectiveSendWireMessage);
+    if (clientConnectionId) {
+      const targetSession = activeSessions.get(clientConnectionId);
+      const liveSessionSender = targetSession?.sendWireMessage;
+      const effectiveSendWireMessage = typeof liveSessionSender === "function"
+        ? liveSessionSender
+        : sendWireMessage;
+      if (targetSession?.isResumed && typeof effectiveSendWireMessage === "function") {
+        sendBufferedEntry(targetSession, bufferEntry, effectiveSendWireMessage);
+      }
+      return;
+    }
+
+    for (const session of activeSessions.values()) {
+      const liveSessionSender = session?.sendWireMessage;
+      const effectiveSendWireMessage = typeof liveSessionSender === "function"
+        ? liveSessionSender
+        : sendWireMessage;
+      if (session?.isResumed && typeof effectiveSendWireMessage === "function") {
+        sendBufferedEntry(session, bufferEntry, effectiveSendWireMessage);
+      }
     }
   }
 
   function isSecureChannelReady() {
-    return Boolean(activeSession?.isResumed);
+    for (const session of activeSessions.values()) {
+      if (session?.isResumed) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function handleClientHello(message, sendControlMessage) {
@@ -136,19 +167,30 @@ function createBridgeSecureTransport({
     const phoneIdentityPublicKey = normalizeNonEmptyString(message.phoneIdentityPublicKey);
     const phoneEphemeralPublicKey = normalizeNonEmptyString(message.phoneEphemeralPublicKey);
     const clientNonceBase64 = normalizeNonEmptyString(message.clientNonce);
+    const clientConnectionId = normalizeNonEmptyString(message.clientConnectionId) || phoneDeviceId;
+    const clientType = normalizeClientType(message.clientType);
+    const clientDisplayName = normalizeNonEmptyString(message.clientDisplayName);
 
     if (protocolVersion !== SECURE_PROTOCOL_VERSION || incomingSessionId !== sessionId) {
       sendControlMessage(createSecureError({
         code: "update_required",
         message: "The bridge and iPhone are not using the same secure transport version.",
+        clientConnectionId,
       }));
       return;
     }
 
-    if (!phoneDeviceId || !phoneIdentityPublicKey || !phoneEphemeralPublicKey || !clientNonceBase64) {
+    if (
+      !clientConnectionId
+      || !phoneDeviceId
+      || !phoneIdentityPublicKey
+      || !phoneEphemeralPublicKey
+      || !clientNonceBase64
+    ) {
       sendControlMessage(createSecureError({
         code: "invalid_client_hello",
         message: "The iPhone handshake is missing required secure fields.",
+        clientConnectionId,
       }));
       return;
     }
@@ -157,31 +199,37 @@ function createBridgeSecureTransport({
       sendControlMessage(createSecureError({
         code: "invalid_handshake_mode",
         message: "The iPhone requested an unknown secure pairing mode.",
+        clientConnectionId,
       }));
       return;
     }
 
     if (handshakeMode === HANDSHAKE_MODE_QR_BOOTSTRAP && Date.now() > currentPairingExpiresAt) {
-      sendControlMessage(createSecureError({
-        code: "pairing_expired",
-        message: "The pairing QR code has expired. Generate a new QR code from the bridge.",
-      }));
-      return;
+      const previousExpiresAt = currentPairingExpiresAt;
+      currentPairingExpiresAt = Date.now() + MAX_PAIRING_AGE_MS;
+      console.warn(
+        `[remodex] pairing expiry drift detected session=${shortId(sessionId)} `
+        + `now=${new Date().toISOString()} `
+        + `previousExpiresAt=${new Date(previousExpiresAt).toISOString()} `
+        + `refreshedExpiresAt=${new Date(currentPairingExpiresAt).toISOString()}`
+      );
     }
 
-    const trustedPhonePublicKey = getTrustedPhonePublicKey(currentDeviceState, phoneDeviceId);
+    const trustedDevicePublicKey = getTrustedDevicePublicKey(currentDeviceState, phoneDeviceId);
     if (handshakeMode === HANDSHAKE_MODE_TRUSTED_RECONNECT) {
-      if (!trustedPhonePublicKey) {
+      if (!trustedDevicePublicKey) {
         sendControlMessage(createSecureError({
           code: "phone_not_trusted",
           message: "This iPhone is not trusted by the current bridge session. Scan a fresh QR code to pair again.",
+          clientConnectionId,
         }));
         return;
       }
-      if (trustedPhonePublicKey !== phoneIdentityPublicKey) {
+      if (trustedDevicePublicKey !== phoneIdentityPublicKey) {
         sendControlMessage(createSecureError({
           code: "phone_identity_changed",
           message: "The trusted iPhone identity does not match this reconnect attempt.",
+          clientConnectionId,
         }));
         return;
       }
@@ -192,6 +240,7 @@ function createBridgeSecureTransport({
       sendControlMessage(createSecureError({
         code: "invalid_client_nonce",
         message: "The iPhone secure nonce could not be decoded.",
+        clientConnectionId,
       }));
       return;
     }
@@ -232,28 +281,33 @@ function createBridgeSecureTransport({
       + `transcript=${transcriptDigest(transcriptBytes)}`
     );
 
-    pendingHandshake = {
+    pendingHandshakes.set(clientConnectionId, {
+      clientConnectionId,
       sessionId,
       handshakeMode,
       keyEpoch,
       phoneDeviceId,
       phoneIdentityPublicKey,
+      clientType,
+      clientDisplayName,
       phoneEphemeralPublicKey,
       macEphemeralPrivateKey: base64UrlToBase64(privateJwk.d),
       macEphemeralPublicKey: base64UrlToBase64(publicJwk.x),
       transcriptBytes,
       expiresAtForTranscript,
-    };
-    activeSession = null;
+    });
+    activeSessions.delete(clientConnectionId);
+    const nextPendingHandshake = pendingHandshakes.get(clientConnectionId);
 
     sendControlMessage({
       kind: "serverHello",
+      clientConnectionId,
       protocolVersion: SECURE_PROTOCOL_VERSION,
       sessionId,
       handshakeMode,
       macDeviceId: currentDeviceState.macDeviceId,
       macIdentityPublicKey: currentDeviceState.macIdentityPublicKey,
-      macEphemeralPublicKey: pendingHandshake.macEphemeralPublicKey,
+      macEphemeralPublicKey: nextPendingHandshake.macEphemeralPublicKey,
       serverNonce: serverNonce.toString("base64"),
       keyEpoch,
       expiresAtForTranscript,
@@ -263,10 +317,14 @@ function createBridgeSecureTransport({
   }
 
   function handleClientAuth(message, sendControlMessage) {
+    const clientConnectionId = normalizeNonEmptyString(message.clientConnectionId)
+      || normalizeNonEmptyString(message.phoneDeviceId);
+    const pendingHandshake = pendingHandshakes.get(clientConnectionId);
     if (!pendingHandshake) {
       sendControlMessage(createSecureError({
         code: "unexpected_client_auth",
         message: "The bridge did not have a pending secure handshake to finalize.",
+        clientConnectionId,
       }));
       return;
     }
@@ -281,10 +339,11 @@ function createBridgeSecureTransport({
       || keyEpoch !== pendingHandshake.keyEpoch
       || !phoneSignature
     ) {
-      pendingHandshake = null;
+      pendingHandshakes.delete(clientConnectionId);
       sendControlMessage(createSecureError({
         code: "invalid_client_auth",
         message: "The secure client authentication payload was invalid.",
+        clientConnectionId,
       }));
       return;
     }
@@ -299,10 +358,11 @@ function createBridgeSecureTransport({
       phoneSignature
     );
     if (!phoneVerified) {
-      pendingHandshake = null;
+      pendingHandshakes.delete(clientConnectionId);
       sendControlMessage(createSecureError({
         code: "invalid_phone_signature",
         message: "The iPhone secure signature could not be verified.",
+        clientConnectionId,
       }));
       return;
     }
@@ -335,52 +395,67 @@ function createBridgeSecureTransport({
       String(pendingHandshake.keyEpoch),
     ].join("|");
 
-    activeSession = {
+    let nextSession = {
+      clientConnectionId,
       sessionId: pendingHandshake.sessionId,
       keyEpoch: pendingHandshake.keyEpoch,
       phoneDeviceId: pendingHandshake.phoneDeviceId,
       phoneIdentityPublicKey: pendingHandshake.phoneIdentityPublicKey,
+      clientType: pendingHandshake.clientType || "iphone",
+      clientDisplayName: pendingHandshake.clientDisplayName || "",
       phoneToMacKey: deriveAesKey(sharedSecret, salt, `${infoPrefix}|phoneToMac`),
       macToPhoneKey: deriveAesKey(sharedSecret, salt, `${infoPrefix}|macToPhone`),
       lastInboundCounter: -1,
       nextOutboundCounter: 0,
       isResumed: false,
       sendWireMessage: liveSendWireMessage,
+      lastRelayedBridgeOutboundSeq: nextBridgeOutboundSeq - 1,
+      connectedAt: Date.now(),
     };
 
     nextKeyEpoch = pendingHandshake.keyEpoch + 1;
     if (
       pendingHandshake.handshakeMode === HANDSHAKE_MODE_QR_BOOTSTRAP
-      || getTrustedPhonePublicKey(currentDeviceState, pendingHandshake.phoneDeviceId)
+      || getTrustedDevicePublicKey(currentDeviceState, pendingHandshake.phoneDeviceId)
     ) {
-      // Lock the trusted phone identity so later reconnects can be verified cleanly.
-      const previousTrustedPhonePublicKey = getTrustedPhonePublicKey(
+      const previousTrustedDevice = getTrustedDevice(currentDeviceState, pendingHandshake.phoneDeviceId);
+      currentDeviceState = rememberTrustedDevice(
+        currentDeviceState,
+        {
+          deviceId: pendingHandshake.phoneDeviceId,
+          identityPublicKey: pendingHandshake.phoneIdentityPublicKey,
+          clientType: pendingHandshake.clientType,
+          displayName: pendingHandshake.clientDisplayName,
+        }
+      );
+      currentDeviceState = updateTrustedDeviceLastSeen(
         currentDeviceState,
         pendingHandshake.phoneDeviceId
       );
-      currentDeviceState = rememberTrustedPhone(
-        currentDeviceState,
-        pendingHandshake.phoneDeviceId,
-        pendingHandshake.phoneIdentityPublicKey
-      );
-      if (previousTrustedPhonePublicKey !== pendingHandshake.phoneIdentityPublicKey) {
-        onTrustedPhoneUpdate?.(currentDeviceState);
+      if (
+        previousTrustedDevice?.identityPublicKey !== pendingHandshake.phoneIdentityPublicKey
+        || previousTrustedDevice?.displayName !== (pendingHandshake.clientDisplayName || null)
+        || previousTrustedDevice?.clientType !== (pendingHandshake.clientType || "iphone")
+      ) {
+        onTrustedDeviceUpdate?.(currentDeviceState);
       }
     }
-    if (pendingHandshake.handshakeMode === HANDSHAKE_MODE_QR_BOOTSTRAP) {
-      resetOutboundReplayState();
-    }
 
-    pendingHandshake = null;
+    activeSessions.set(clientConnectionId, nextSession);
+    pendingHandshakes.delete(clientConnectionId);
     sendControlMessage({
       kind: "secureReady",
+      clientConnectionId,
       sessionId,
-      keyEpoch: activeSession.keyEpoch,
+      keyEpoch: nextSession.keyEpoch,
       macDeviceId: currentDeviceState.macDeviceId,
     });
+    onClientSessionReady?.(describeClientSession(nextSession, currentDeviceState));
   }
 
   function handleResumeState(message) {
+    const clientConnectionId = normalizeNonEmptyString(message.clientConnectionId);
+    const activeSession = activeSessions.get(clientConnectionId);
     if (!activeSession) {
       return;
     }
@@ -392,21 +467,24 @@ function createBridgeSecureTransport({
     }
 
     const lastAppliedBridgeOutboundSeq = Number(message.lastAppliedBridgeOutboundSeq) || 0;
-    lastRelayedBridgeOutboundSeq = lastAppliedBridgeOutboundSeq;
+    activeSession.lastRelayedBridgeOutboundSeq = lastAppliedBridgeOutboundSeq;
     const missingEntries = replayableOutboundEntries(lastAppliedBridgeOutboundSeq);
     activeSession.isResumed = true;
     for (const entry of missingEntries) {
-      if (!sendBufferedEntry(entry, activeSession.sendWireMessage)) {
+      if (!sendBufferedEntry(activeSession, entry, activeSession.sendWireMessage)) {
         break;
       }
     }
   }
 
   function handleEncryptedEnvelope(message, sendControlMessage, onApplicationMessage) {
+    const clientConnectionId = normalizeNonEmptyString(message.clientConnectionId);
+    const activeSession = activeSessions.get(clientConnectionId);
     if (!activeSession) {
       sendControlMessage(createSecureError({
         code: "secure_channel_unavailable",
         message: "The secure channel is not ready yet on the bridge.",
+        clientConnectionId,
       }));
       return true;
     }
@@ -425,6 +503,7 @@ function createBridgeSecureTransport({
       sendControlMessage(createSecureError({
         code: "invalid_envelope",
         message: "The bridge rejected an invalid or replayed secure envelope.",
+        clientConnectionId,
       }));
       return true;
     }
@@ -434,6 +513,7 @@ function createBridgeSecureTransport({
       sendControlMessage(createSecureError({
         code: "decrypt_failed",
         message: "The bridge could not decrypt the iPhone secure payload.",
+        clientConnectionId,
       }));
       return true;
     }
@@ -445,20 +525,26 @@ function createBridgeSecureTransport({
       sendControlMessage(createSecureError({
         code: "invalid_payload",
         message: "The secure payload did not contain a usable application message.",
+        clientConnectionId,
       }));
       return true;
     }
 
-    onApplicationMessage(payloadText);
+    onApplicationMessage(payloadText, {
+      clientConnectionId,
+      phoneDeviceId: activeSession.phoneDeviceId,
+      clientType: activeSession.clientType,
+      clientDisplayName: activeSession.clientDisplayName,
+    });
     return true;
   }
 
   function bindLiveSendWireMessage(sendWireMessage) {
     liveSendWireMessage = sendWireMessage;
-    if (activeSession) {
-      activeSession.sendWireMessage = sendWireMessage;
-      replayBufferedOutboundMessages();
+    for (const session of activeSessions.values()) {
+      session.sendWireMessage = sendWireMessage;
     }
+    replayBufferedOutboundMessages();
   }
 
   function trimOutboundBuffer() {
@@ -474,15 +560,7 @@ function createBridgeSecureTransport({
     }
   }
 
-  // Starts each fresh QR bootstrap with a clean catch-up window for the single trusted phone.
-  function resetOutboundReplayState() {
-    outboundBuffer.length = 0;
-    outboundBufferBytes = 0;
-    lastRelayedBridgeOutboundSeq = 0;
-    nextBridgeOutboundSeq = 1;
-  }
-
-  function sendBufferedEntry(entry, sendWireMessage) {
+  function sendBufferedEntry(activeSession, entry, sendWireMessage) {
     if (!activeSession?.isResumed || typeof sendWireMessage !== "function") {
       return false;
     }
@@ -496,7 +574,8 @@ function createBridgeSecureTransport({
       SECURE_SENDER_MAC,
       activeSession.nextOutboundCounter,
       sessionId,
-      activeSession.keyEpoch
+      activeSession.keyEpoch,
+      activeSession.clientConnectionId
     );
     activeSession.nextOutboundCounter += 1;
     return sendWireMessage(JSON.stringify(envelope)) !== false;
@@ -511,15 +590,52 @@ function createBridgeSecureTransport({
   // Replays from the last phone ack instead of local socket writes, so a relay
   // flap cannot make the bridge skip output the phone never actually received.
   function replayBufferedOutboundMessages() {
-    if (!activeSession?.isResumed || typeof activeSession.sendWireMessage !== "function") {
-      return;
-    }
+    for (const session of activeSessions.values()) {
+      if (!session?.isResumed || typeof session.sendWireMessage !== "function") {
+        continue;
+      }
 
-    for (const entry of replayableOutboundEntries(lastRelayedBridgeOutboundSeq)) {
-      if (!sendBufferedEntry(entry, activeSession.sendWireMessage)) {
-        break;
+      for (const entry of replayableOutboundEntries(session.lastRelayedBridgeOutboundSeq)) {
+        if (!sendBufferedEntry(session, entry, session.sendWireMessage)) {
+          break;
+        }
       }
     }
+  }
+
+  function removeClientSession(clientConnectionId) {
+    const normalizedClientConnectionId = normalizeNonEmptyString(clientConnectionId);
+    if (!normalizedClientConnectionId) {
+      return false;
+    }
+
+    pendingHandshakes.delete(normalizedClientConnectionId);
+    const activeSession = activeSessions.get(normalizedClientConnectionId);
+    if (!activeSession) {
+      return false;
+    }
+
+    activeSessions.delete(normalizedClientConnectionId);
+    onClientSessionClosed?.(describeClientSession(activeSession, currentDeviceState));
+    return true;
+  }
+
+  function refreshDeviceState(nextDeviceState) {
+    currentDeviceState = nextDeviceState;
+    for (const [clientConnectionId, session] of activeSessions.entries()) {
+      const trustedDevice = getTrustedDevice(currentDeviceState, session.phoneDeviceId);
+      if (trustedDevice) {
+        continue;
+      }
+      activeSessions.delete(clientConnectionId);
+      onClientSessionClosed?.(describeClientSession(session, currentDeviceState));
+    }
+  }
+
+  function listActiveSecureClients() {
+    return Array.from(activeSessions.values())
+      .map((session) => describeClientSession(session, currentDeviceState))
+      .sort((left, right) => left.connectedAt - right.connectedAt);
   }
 
   return {
@@ -529,7 +645,10 @@ function createBridgeSecureTransport({
     createPairingPayload,
     handleIncomingWireMessage,
     isSecureChannelReady,
+    listActiveSecureClients,
     queueOutboundApplicationMessage,
+    refreshDeviceState,
+    removeClientSession,
   };
 }
 
@@ -554,7 +673,7 @@ function transcriptDigest(transcriptBytes) {
   return createHash("sha256").update(transcriptBytes).digest("hex").slice(0, 16);
 }
 
-function encryptEnvelopePayload(payloadObject, key, sender, counter, sessionId, keyEpoch) {
+function encryptEnvelopePayload(payloadObject, key, sender, counter, sessionId, keyEpoch, clientConnectionId = "") {
   const nonce = nonceForDirection(sender, counter);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   const ciphertext = Buffer.concat([
@@ -570,6 +689,7 @@ function encryptEnvelopePayload(payloadObject, key, sender, counter, sessionId, 
     keyEpoch,
     sender,
     counter,
+    clientConnectionId: normalizeNonEmptyString(clientConnectionId),
     ciphertext: ciphertext.toString("base64"),
     tag: tag.toString("base64"),
   };
@@ -684,12 +804,35 @@ function nonceForDirection(sender, counter) {
   return nonce;
 }
 
-function createSecureError({ code, message }) {
+function createSecureError({ code, message, clientConnectionId = "" }) {
   return {
     kind: "secureError",
     code,
     message,
+    clientConnectionId: normalizeNonEmptyString(clientConnectionId),
   };
+}
+
+function describeClientSession(session, currentDeviceState) {
+  const trustedDevice = getTrustedDevice(currentDeviceState, session.phoneDeviceId);
+  return {
+    clientConnectionId: session.clientConnectionId,
+    deviceId: session.phoneDeviceId,
+    identityPublicKey: session.phoneIdentityPublicKey,
+    clientType: trustedDevice?.clientType || session.clientType || "iphone",
+    displayName: trustedDevice?.displayName || session.clientDisplayName || "",
+    keyEpoch: session.keyEpoch,
+    connectedAt: session.connectedAt,
+    isResumed: Boolean(session.isResumed),
+  };
+}
+
+function normalizeClientType(value) {
+  const normalized = normalizeNonEmptyString(value).toLowerCase();
+  if (normalized === "iphone" || normalized === "ipad" || normalized === "mac") {
+    return normalized;
+  }
+  return "iphone";
 }
 
 function normalizeNonEmptyString(value) {

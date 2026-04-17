@@ -14,6 +14,132 @@ private let runtimeDebugTimestampFormatter: DateFormatter = {
 }()
 
 extension CodexService {
+    var currentClientConnectionId: String {
+        phoneIdentityState.phoneDeviceId
+    }
+
+    var isViewingBridgeControlledRuntime: Bool {
+        bridgeRuntimeSnapshot != nil
+    }
+
+    var isWriterClient: Bool {
+        bridgeControlSnapshot?.writer?.clientConnectionId == currentClientConnectionId
+    }
+
+    var currentWriterDisplayName: String? {
+        let writer = bridgeControlSnapshot?.writer
+        return writer?.displayName ?? writer?.deviceId
+    }
+
+    func refreshBridgeControlSnapshot() async {
+        guard isConnected else {
+            return
+        }
+
+        do {
+            let response = try await sendRequest(method: "bridge/control/status/read", params: nil)
+            guard let result = response.result else {
+                return
+            }
+            guard let snapshot = decodeModel(CodexBridgeControlSnapshot.self, from: result) else {
+                return
+            }
+            applyBridgeControlSnapshot(snapshot)
+        } catch {
+            debugRuntimeLog("bridge/control/status/read failed: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshBridgeRuntimeSnapshot() async {
+        guard isConnected else {
+            return
+        }
+
+        do {
+            let response = try await sendRequest(method: "config/read", params: nil)
+            guard let result = response.result else {
+                return
+            }
+            guard let snapshot = decodeModel(CodexBridgeRuntimeSnapshot.self, from: result) else {
+                return
+            }
+            applyBridgeRuntimeSnapshot(snapshot)
+        } catch {
+            debugRuntimeLog("config/read failed: \(error.localizedDescription)")
+        }
+    }
+
+    func takeBridgeControl() async {
+        guard isConnected else {
+            return
+        }
+
+        do {
+            _ = try await sendRequest(method: "bridge/control/takeover", params: nil)
+            await refreshBridgeControlSnapshot()
+            await refreshBridgeRuntimeSnapshot()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func applyBridgeControlSnapshot(_ snapshot: CodexBridgeControlSnapshot) {
+        bridgeControlSnapshot = snapshot
+        if let runtime = snapshot.runtime {
+            applyBridgeRuntimeSnapshot(runtime)
+        }
+        if isWriterClient, lastErrorMessage?.contains("control of this Mac") == true {
+            lastErrorMessage = nil
+        }
+    }
+
+    func applyBridgeRuntimeSnapshot(_ snapshot: CodexBridgeRuntimeSnapshot) {
+        bridgeRuntimeSnapshot = snapshot
+        if let model = snapshot.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            selectedModelId = model
+        }
+        let reasoning = snapshot.reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedReasoningEffort = (reasoning?.isEmpty == false) ? reasoning : nil
+        if let tier = snapshot.serviceTier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsedTier = CodexServiceTier(rawValue: tier) {
+            selectedServiceTier = parsedTier
+        } else if snapshot.serviceTier == nil {
+            selectedServiceTier = nil
+        }
+        normalizeRuntimeSelectionsAfterModelsUpdate()
+    }
+
+    func pushBridgeRuntimeSnapshot(
+        model: String? = nil,
+        reasoningEffort: String? = nil,
+        serviceTier: CodexServiceTier? = nil
+    ) {
+        guard isConnected else {
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let params: RPCObject = [
+                    "model": .string(model ?? self.runtimeModelIdentifierForTurn() ?? ""),
+                    "reasoningEffort": reasoningEffort.map(JSONValue.string) ?? .null,
+                    "serviceTier": serviceTier.map { .string($0.rawValue) } ?? .null,
+                ]
+                let response = try await self.sendRequest(method: "config/write", params: .object(params))
+                if let result = response.result,
+                   let snapshot = try? self.decodeModel(CodexBridgeRuntimeSnapshot.self, from: result) {
+                    self.applyBridgeRuntimeSnapshot(snapshot)
+                } else {
+                    await self.refreshBridgeRuntimeSnapshot()
+                }
+            } catch {
+                self.debugRuntimeLog("config/write failed: \(error.localizedDescription)")
+                self.lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
     // Resolves the effective per-chat override record after normalizing the thread id.
     func threadRuntimeOverride(for threadId: String?) -> CodexThreadRuntimeOverride? {
         guard let normalizedThreadID = normalizedInterruptIdentifier(threadId) else {
@@ -91,12 +217,18 @@ extension CodexService {
         let normalized = modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
         selectedModelId = (normalized?.isEmpty == false) ? normalized : nil
         normalizeRuntimeSelectionsAfterModelsUpdate()
+        if isConnected {
+            pushBridgeRuntimeSnapshot(model: selectedModelId, reasoningEffort: selectedReasoningEffort, serviceTier: selectedServiceTier)
+        }
     }
 
     func setSelectedReasoningEffort(_ effort: String?) {
         let normalized = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
         selectedReasoningEffort = (normalized?.isEmpty == false) ? normalized : nil
         normalizeRuntimeSelectionsAfterModelsUpdate()
+        if isConnected {
+            pushBridgeRuntimeSnapshot(model: selectedModelId, reasoningEffort: selectedReasoningEffort, serviceTier: selectedServiceTier)
+        }
     }
 
     func setThreadReasoningEffortOverride(_ effort: String, for threadId: String?) {
@@ -130,6 +262,9 @@ extension CodexService {
     func setSelectedServiceTier(_ serviceTier: CodexServiceTier?) {
         selectedServiceTier = serviceTier
         persistRuntimeSelections()
+        if isConnected {
+            pushBridgeRuntimeSnapshot(model: selectedModelId, reasoningEffort: selectedReasoningEffort, serviceTier: selectedServiceTier)
+        }
     }
 
     func setThreadServiceTierOverride(_ serviceTier: CodexServiceTier?, for threadId: String?) {
@@ -200,6 +335,12 @@ extension CodexService {
     }
 
     func selectedReasoningEffortForSelectedModel(threadId: String? = nil) -> String? {
+        if availableModels.isEmpty,
+           let reasoning = bridgeRuntimeSnapshot?.reasoningEffort,
+           !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return reasoning
+        }
+
         guard let model = selectedModelOption() else {
             return nil
         }
@@ -234,7 +375,7 @@ extension CodexService {
     }
 
     func runtimeModelIdentifierForTurn() -> String? {
-        selectedModelOption()?.model
+        bridgeRuntimeSnapshot?.model ?? selectedModelOption()?.model ?? selectedModelId
     }
 
     func effectiveServiceTier(for threadId: String? = nil) -> CodexServiceTier? {
@@ -340,11 +481,10 @@ extension CodexService {
             }
         }
 
-        var finalAttemptParams = baseParams
         debugRuntimeLog("\(method) fallback using minimal payload")
         return try await sendRequestWithApprovalPolicyFallback(
             method: method,
-            baseParams: finalAttemptParams,
+            baseParams: baseParams,
             context: "minimal"
         )
     }
